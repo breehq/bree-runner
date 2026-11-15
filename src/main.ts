@@ -11,6 +11,7 @@ const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.ur
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  const safeActorId = () => { try { return config.actorId(); } catch { return null; } };
   const auth = new Authenticator({
     publicKey: config.publicKey,
     alg: config.jwtAlg,
@@ -28,7 +29,7 @@ async function main(): Promise<void> {
   server.listen(config.port, config.host, () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : config.port;
-    log("info", "listening", { port, state_dir: config.stateDir, actor_id: config.actorId });
+    log("info", "listening", { port, state_dir: config.stateDir, actor_id: safeActorId() });
   });
 
   // Substrate sends SIGTERM on eviction; the core suspends the actor instead of letting it exit.

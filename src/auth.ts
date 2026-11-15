@@ -7,7 +7,7 @@ export class AuthError extends Error {}
 export type AuthOptions = {
   publicKey: string;
   alg: string;
-  audience: string;
+  audience: () => string;
   issuer: string | undefined;
   maxLifetimeSec: number;
   clockToleranceSec: number;
@@ -40,7 +40,7 @@ export class Authenticator {
     let payload;
     try {
       ({ payload } = await jwtVerify(match[1], this.key, {
-        audience: this.opts.audience,
+        audience: this.opts.audience(),
         issuer: this.opts.issuer,
         algorithms: [this.opts.alg],
         clockTolerance: this.opts.clockToleranceSec,

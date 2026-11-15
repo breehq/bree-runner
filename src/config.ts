@@ -8,7 +8,7 @@ export type Config = {
   port: number;
   host: string;
   stateDir: string;
-  actorId: string;
+  actorId: () => string;
   publicKey: string;
   jwtAlg: string;
   jwtIssuer: string | undefined;
@@ -21,12 +21,6 @@ export type Config = {
 };
 
 export class ConfigError extends Error {}
-
-function required(env: NodeJS.ProcessEnv, name: string): string {
-  const value = env[name];
-  if (!value) throw new ConfigError(`${name} is required`);
-  return value;
-}
 
 function int(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
   const raw = env[name];
@@ -51,6 +45,18 @@ export function parseCommand(raw: string): string[] {
   return parts;
 }
 
+// Read on every call: actors restore from the golden actor's memory, and Substrate rewrites these files on each wake.
+function actorId(env: NodeJS.ProcessEnv): () => string {
+  const fixed = env.BREE_ACTOR_ID;
+  if (fixed) return () => fixed;
+  const dir = env.BREE_ACTOR_METADATA_DIR;
+  if (!dir) throw new ConfigError("BREE_ACTOR_ID or BREE_ACTOR_METADATA_DIR is required");
+  return () => {
+    const read = (name: string) => readFileSync(path.join(dir, name), "utf8").trim();
+    return `${read("atespace")}/${read("name")}`;
+  };
+}
+
 function publicKey(env: NodeJS.ProcessEnv): string {
   if (env.BREE_CORE_PUBLIC_KEY) return env.BREE_CORE_PUBLIC_KEY;
   if (env.BREE_CORE_PUBLIC_KEY_FILE) return readFileSync(env.BREE_CORE_PUBLIC_KEY_FILE, "utf8");
@@ -62,7 +68,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: int(env, "BREE_RUNNER_PORT", 80),
     host: env.BREE_RUNNER_HOST || "0.0.0.0",
     stateDir: path.resolve(env.BREE_STATE_DIR || "/var/lib/bree-runner"),
-    actorId: required(env, "BREE_ACTOR_ID"),
+    actorId: actorId(env),
     publicKey: publicKey(env),
     jwtAlg: env.BREE_JWT_ALG || "EdDSA",
     jwtIssuer: env.BREE_JWT_ISSUER || undefined,

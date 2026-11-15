@@ -48,7 +48,7 @@ It mints its own keypair, starts a runner in a temp dir, runs one turn, prints t
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BREE_ACTOR_ID` | required | `<atespace>/<actor>`; the JWT `aud` the runner accepts |
+| `BREE_ACTOR_ID` (or `BREE_ACTOR_METADATA_DIR`: a Substrate `actorMetadata` volume with `atespace` and `name` files, re-read per request) | required | `<atespace>/<actor>`; the JWT `aud` the runner accepts |
 | `BREE_CORE_PUBLIC_KEY` | | The core's public key: SPKI PEM or a JWK (JSON) |
 | `BREE_CORE_PUBLIC_KEY_FILE` | | Path to the same, if `BREE_CORE_PUBLIC_KEY` is unset |
 | `BREE_JWT_ALG` | `EdDSA` | The one JWS algorithm accepted |
