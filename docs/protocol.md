@@ -16,6 +16,8 @@ Each request carries `Authorization: Bearer <JWT>`, signed by the core:
 - `exp` ≤ 5 minutes
 - `jti`, which the runner rejects on reuse within the token's lifetime
 
+One algorithm is accepted (EdDSA by default). `exp`, `jti` and `aud` are required, and a token whose `exp` is more than 5 minutes out is rejected. Every request needs a fresh token, including each reconnect to `/v0/events`.
+
 The runner verifies the token against the core's public key from its template. Anything that fails verification gets a 401. The router's mTLS allowlist proves the caller is *a* trusted client. The JWT proves the core meant *this* session.
 
 ## Endpoints
@@ -30,6 +32,44 @@ The runner verifies the token against the core's public key from its template. A
 | `GET /v0/events?after=<seq>&wait=<s>` | The **event log** from `seq` onward, as NDJSON, streamed until `wait` expires (at most 60 s). The client reconnects with the last `seq` it saw. |
 | `POST /v0/permissions/{request_id}` | Answers a harness permission request with an option id. |
 
+Errors are JSON, `{"error": "<code>", "message": "…"}`, plus fields named below.
+
+### `GET /healthz`
+
+Returns `{"ok": true, "wake_count": n}` at once. If a session is configured and the harness isn't running, it starts the harness in the background and `session/load`s the session; `harness_restarted` marks when that finishes. The probe doesn't wait for it, because Substrate's probe gives each attempt 250 ms. A turn that arrives meanwhile waits for the harness.
+
+### `PUT /v0/session`
+
+```json
+{"harness": "claude-code", "model": "sonnet", "cwd": "/workspace", "mcp_servers": [/* ACP McpServer objects, verbatim */]}
+```
+
+`model` and `mcp_servers` are optional. The model is set through the ACP session config option whose category is `model`; a harness without one, or a model it rejects, fails the request. The configuration is fixed once set: the same body again returns 200 with `/v0/info`, a different one returns 409 `session_conflict`. If the harness can't start or open the session, 502 `harness_failed`, and the request can be retried.
+
+### `POST /v0/turns`
+
+`turn_id` is 1–128 characters of `[A-Za-z0-9._:-]`, and `principal.id` is required. The response, 202 for a new turn and for a repeat, is the turn's current state:
+
+```json
+{"turn_id": "…", "state": "running", "started_seq": 12, "stop_reason": null, "error": null}
+```
+
+`state` is `running`, `completed` or `failed`. A repeat isn't compared with the original body. 409 `busy` carries `active_turn_id`; 409 `session_not_configured` comes before `PUT /v0/session`. The prompt goes to the harness unchanged.
+
+### `POST /v0/turns/{turn_id}/cancel`
+
+202 with the turn's state while it runs, 200 once it has finished, 404 for an unknown turn. Cancelling answers the turn's pending permission requests with `cancelled` and sends ACP `session/cancel`. The turn ends with `turn_completed`, usually with `stop_reason: "cancelled"`.
+
+### `GET /v0/events`
+
+`after` is exclusive and defaults to 0, so `after=0` reads the whole log. `wait` defaults to 0, which returns what's there and ends. Otherwise the response streams new events until `wait` seconds pass, even if a turn ends sooner. `seq` starts at 1 and has no gaps.
+
+### `POST /v0/permissions/{request_id}`
+
+Body `{"option_id": "…"}`, one of the request's ACP `options`. 200 `{"request_id", "outcome"}`. Repeating the same answer returns 200, a different one 409 `already_resolved`. An unknown or expired request is 404, and so is any request from before a restart, because the harness that asked is gone. An option that wasn't offered is 400.
+
+If the core doesn't answer within the timeout (5 minutes by default), the runner picks the request's `reject_once` option, else `reject_always`, else answers `cancelled`.
+
 ## Events
 
 One JSON object per line, appended to a log on disk so that it survives a cold boot:
@@ -38,14 +78,23 @@ One JSON object per line, appended to a log on disk so that it survives a cold b
 {"seq": 42, "turn_id": "…", "at": "2026-11-15T20:01:02.345Z", "type": "acp_update", "acp": { /* session/update params, verbatim */ }}
 ```
 
-Types:
-- `turn_started`
-- `acp_update`: an agent message chunk, tool call, plan and so on, verbatim from ACP
-- `permission_request`: the ACP request, with a `request_id`
-- `turn_completed`: with the ACP `stopReason`
-- `turn_failed`: with an error
-- `harness_restarted`: after a cold boot, the conversation reloaded from disk
-- `wake`: with the wake count
+`turn_id` is present on events that belong to a turn and absent otherwise. Types:
+- `turn_started`: with `principal` and `prompt`
+- `acp_update`: an agent message chunk, tool call, plan and so on, verbatim from ACP, in `acp`. Updates outside a turn (an adapter's `available_commands_update` after `session/new`, say) have no `turn_id`. The history that `session/load` replays is not relayed: it is already in the log.
+- `permission_request`: the ACP request in `acp`, with a `request_id`
+- `permission_resolved`: `request_id`, the ACP `outcome`, and `by`: `core`, `timeout`, `cancel`, or `harness` (the harness withdrew it or exited)
+- `turn_completed`: with the ACP `stopReason` as `stop_reason`
+- `turn_failed`: with an `error`. A turn still running when the runner restarts fails on recovery.
+- `harness_restarted`: the harness was started again and the conversation reloaded with `session/load`, with `acp_session_id`, `harness` and `harness_info`
+- `wake`: with `wake_count`
+
+The log is written before the event is visible, and fsynced on every event except `acp_update`. A torn last line from a crash is dropped on start.
+
+## State on disk
+
+In the state dir: `events.ndjson`, the log, and `session.json`, the session configuration and the ACP session id. Everything else (turns, wake count, harness state) is rebuilt from these on start. The first `PUT /v0/session` uses ACP `session/new`; every later harness start uses `session/load` with the stored id.
+
+`GET /v0/info` returns `protocol_versions`, `runner_version`, `harness`, `harness_info` (the adapter's ACP `agentInfo`), `harness_state` (`stopped`, `starting`, `ready`, `failed`), `harness_error`, `session_state` (`unconfigured`, `configured`, `created`), `acp_session_id`, `active_turn_id`, `wake_count` and `last_seq`.
 
 **Permission requests are not where rules are enforced.** The gateways do that. The core answers these requests from policy in code, and it treats them as information about what the harness is about to do.
 
@@ -54,6 +103,13 @@ Types:
 Paths carry the major version (`/v0/...`). `GET /v0/info` lists the versions supported. The core refuses a runner whose supported range doesn't overlap its own. A breaking change gets a new prefix, and the runner serves both for at least one release.
 
 ## Open
+
+- **The `jti` replay cache lives in memory.** It survives suspend and resume in the memory snapshot, but a cold boot forgets it, so a captured token could be replayed for the rest of its lifetime. Persisting it is cheap. Rejecting tokens issued before boot isn't an option: the request that wakes the actor carries a token minted before the boot.
+- **The event log has no retention.** It grows without bound and is held in memory. It needs compaction and a way to say "seq n is gone" (410 for an `after` below the first kept seq).
+- **Idempotent turns don't compare bodies.** A reused `turn_id` with a different prompt is silently treated as a repeat. A hash of the body, and 409 on a mismatch, would catch core bugs.
+- **"A repeat returns the same result" became "returns the turn's current state".** A repeat after completion returns `completed`, not the original `running`. That seems more useful, but it isn't literally the same response.
+- **`wake` on every `/healthz`.** Substrate probes once per wake, so this is right for Substrate. But the endpoint is unauthenticated, so anything the router admits can grow the log, and a probe attempt that times out after the runner answered counts twice.
+- **Harness authentication** is the adapter's own business. codex-acp asks for an ACP `authenticate` unless `DEFAULT_AUTH_REQUEST` is set in its environment. With placeholder credentials and the egress gateway, codex-acp's `gateway` auth method may be the right fit.
 
 - Whether the harness's own permission mode should be "allow everything" inside the sandbox, relying on the gateways, or should route requests to the core. Decide after measuring the round-trip cost.
 - Attachments (files a human sends in Slack) and large outputs: inline content blocks or object storage?
