@@ -14,7 +14,7 @@ const prompt = positionals[1] ?? "List the files in the current directory, then 
 
 const defaults: Record<string, string> = {
   "claude-code": '["npx","-y","@agentclientprotocol/claude-agent-acp@0.107.0"]',
-  codex: '["npx","-y","@agentclientprotocol/codex-acp@0.16.2"]',
+  codex: '["npx","-y","@agentclientprotocol/codex-acp@2.6.0"]',
 };
 
 const root = tempDir("bree-smoke");
@@ -22,6 +22,8 @@ const k = await keys();
 const r = await startRunner(path.join(root, "state"), k, {
   BREE_HARNESS_CMD_CLAUDE_CODE: process.env.BREE_HARNESS_CMD_CLAUDE_CODE ?? defaults["claude-code"]!,
   BREE_HARNESS_CMD_CODEX: process.env.BREE_HARNESS_CMD_CODEX ?? defaults.codex!,
+  // codex-acp signs in with CODEX_API_KEY or OPENAI_API_KEY only when told to.
+  DEFAULT_AUTH_REQUEST: process.env.DEFAULT_AUTH_REQUEST ?? '{"methodId":"api-key"}',
 });
 const c = client(r, k);
 console.error(`runner at ${r.base}, state in ${root}`);
@@ -49,6 +51,9 @@ try {
       if (e.type === "turn_completed" || e.type === "turn_failed") done = true;
     }
   }
+} catch (err) {
+  console.error(`${(err as Error).message}\n--- runner and harness stderr ---\n${r.stderr()}`);
+  process.exitCode = 1;
 } finally {
   await r.kill();
 }
