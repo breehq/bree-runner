@@ -1,0 +1,113 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { AuthError, type Authenticator } from "./auth.js";
+import type { Config } from "./config.js";
+import type { EventLog } from "./eventlog.js";
+import { log } from "./log.js";
+import { HttpError, type Runner } from "./runner.js";
+
+type Deps = { config: Config; auth: Authenticator; events: EventLog; runner: Runner };
+
+function send(res: ServerResponse, status: number, body: unknown): void {
+  const json = JSON.stringify(body);
+  res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(json) });
+  res.end(json);
+}
+
+async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > limit) throw new HttpError(413, "too_large", `body exceeds ${limit} bytes`);
+    chunks.push(chunk);
+  }
+  if (size === 0) return null;
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new HttpError(400, "bad_json", "the body is not valid JSON");
+  }
+}
+
+function nonNegative(raw: string | null, name: string): number {
+  if (raw === null || raw === "") return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new HttpError(400, "bad_request", `${name} must be a non-negative number`);
+  return n;
+}
+
+function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps: Deps): void {
+  const after = Math.floor(nonNegative(url.searchParams.get("after"), "after"));
+  const wait = Math.min(nonNegative(url.searchParams.get("wait"), "wait"), deps.config.maxWaitSec);
+  res.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
+  for (const line of deps.events.linesAfter(after)) res.write(line + "\n");
+  if (wait === 0) {
+    res.end();
+    return;
+  }
+  const unsubscribe = deps.events.subscribe((event, line) => {
+    if (event.seq > after) res.write(line + "\n");
+  });
+  const done = () => {
+    clearTimeout(timer);
+    unsubscribe();
+    if (!res.writableEnded) res.end();
+  };
+  const timer = setTimeout(done, wait * 1000);
+  req.once("close", done);
+}
+
+async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Promise<void> {
+  const url = new URL(req.url ?? "/", "http://runner");
+  const method = req.method ?? "GET";
+  const p = url.pathname;
+
+  if (p === "/healthz") {
+    if (method !== "GET") throw new HttpError(405, "method_not_allowed", "use GET");
+    send(res, 200, { ok: true, wake_count: deps.runner.wake() });
+    return;
+  }
+
+  try {
+    await deps.auth.verify(req.headers.authorization);
+  } catch (err) {
+    if (err instanceof AuthError) throw new HttpError(401, "unauthorized", err.message);
+    throw err;
+  }
+
+  let m: RegExpMatchArray | null;
+  if (p === "/v0/info" && method === "GET") {
+    send(res, 200, deps.runner.info());
+  } else if (p === "/v0/session" && method === "PUT") {
+    send(res, 200, await deps.runner.configureSession(await readJson(req, deps.config.maxBodyBytes)));
+  } else if (p === "/v0/turns" && method === "POST") {
+    const r = deps.runner.startTurn(await readJson(req, deps.config.maxBodyBytes));
+    send(res, r.status, r.body);
+  } else if ((m = p.match(/^\/v0\/turns\/([^/]+)\/cancel$/)) && method === "POST") {
+    const r = await deps.runner.cancelTurn(decodeURIComponent(m[1]!));
+    send(res, r.status, r.body);
+  } else if (p === "/v0/events" && method === "GET") {
+    streamEvents(req, res, url, deps);
+  } else if ((m = p.match(/^\/v0\/permissions\/([^/]+)$/)) && method === "POST") {
+    send(res, 200, deps.runner.answerPermission(decodeURIComponent(m[1]!), await readJson(req, deps.config.maxBodyBytes)));
+  } else {
+    throw new HttpError(404, "not_found", `${method} ${p}`);
+  }
+}
+
+export function createRunnerServer(deps: Deps): Server {
+  return createServer((req, res) => {
+    route(req, res, deps).catch((err: unknown) => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      if (err instanceof HttpError) {
+        send(res, err.status, { error: err.code, message: err.message, ...err.extra });
+        return;
+      }
+      log("error", "request failed", { path: req.url, error: (err as Error).stack });
+      send(res, 500, { error: "internal", message: (err as Error).message });
+    });
+  });
+}
