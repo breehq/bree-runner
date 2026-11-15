@@ -11,7 +11,7 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 
 ## Scope
 
-Dials out to the core over a WebSocket with a session-scoped token; starts the harness through its ACP adapter and relays turns, streamed output, cancellations and permission requests; points the harness at the MCP tool gateway and the egress gateway; reconnects after every resume. Owns the versioned core–runner protocol. Harness-specific code lives here, never in the core.
+Serves HTTP/WebSocket inside the actor; the core reaches it through Agent Substrate's router (which also wakes a suspended actor), and it never dials the core. Starts the harness through its ACP adapter and relays turns, streamed output, cancellations and permission requests; configures the harness's MCP connection to the core's tool gateway, its placeholder model credential and trust for the egress CA; answers Substrate's wake probe and re-checks the harness after every resume. Owns the versioned core–runner protocol. Harness-specific code lives here, never in the core.
 
 Never receives credentials. Language: to be decided.
 
