@@ -142,6 +142,25 @@ describe("system prompt", () => {
   });
 });
 
+describe("builtin tools", () => {
+  test("off for claude-code passes the tools option on new and load; codex refuses", async () => {
+    const stateDir = path.join(tempDir("runner"), "state");
+    const first = await setup({}, stateDir);
+    assert.equal((await first.c.req("PUT", "/v0/session", { harness: "codex", cwd: first.cwd, builtin_tools: false })).status, 400);
+    assert.equal((await first.c.req("PUT", "/v0/session", { harness: "claude-code", cwd: first.cwd, builtin_tools: false })).status, 200);
+    await first.c.req("POST", "/v0/turns", { turn_id: "m1", principal, prompt: text("meta?") });
+    const { all } = await first.c.waitFor((e) => e.type === "turn_completed");
+    assert.match(agentText(all), /meta=\{"claudeCode":\{"options":\{"tools":\[\]\}\}\}$/);
+
+    await first.r.kill();
+    const second = await setup({}, stateDir);
+    await second.c.req("GET", "/healthz");
+    await second.c.req("POST", "/v0/turns", { turn_id: "m2", principal, prompt: text("meta again?") });
+    const again = await second.c.waitFor((e) => e.type === "turn_completed" && e.turn_id === "m2");
+    assert.match(agentText(again.all.filter((e) => e.turn_id === "m2")), /meta=\{"claudeCode":\{"options":\{"tools":\[\]\}\}\}$/);
+  });
+});
+
 describe("permissions", () => {
   test("the core answers a permission request", async () => {
     const { c, cwd } = await setup();

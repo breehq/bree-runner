@@ -36,6 +36,7 @@ type SessionConfig = {
   cwd: string;
   mcp_servers: McpServer[];
   system_prompt: string | null;
+  builtin_tools: boolean;
 };
 
 type PersistedSession = SessionConfig & { acp_session_id: string | null };
@@ -270,13 +271,19 @@ export class Runner {
             cwd: session.cwd,
             mcpServers: session.mcp_servers,
             ...systemPromptParam(self, session),
+            ...harnessMeta(session),
           });
           options = res.configOptions;
         } finally {
           this.loading = false;
         }
       } else {
-        const res = await self.newSession({ cwd: session.cwd, mcpServers: session.mcp_servers, ...systemPromptParam(self, session) });
+        const res = await self.newSession({
+          cwd: session.cwd,
+          mcpServers: session.mcp_servers,
+          ...systemPromptParam(self, session),
+          ...harnessMeta(session),
+        });
         session.acp_session_id = res.sessionId;
         this.persistSession();
         options = res.configOptions;
@@ -364,7 +371,14 @@ async function applyModel(
 }
 
 function configOf(s: SessionConfig): SessionConfig {
-  return { harness: s.harness, model: s.model, cwd: s.cwd, mcp_servers: s.mcp_servers, system_prompt: s.system_prompt ?? null };
+  return {
+    harness: s.harness,
+    model: s.model,
+    cwd: s.cwd,
+    mcp_servers: s.mcp_servers,
+    system_prompt: s.system_prompt ?? null,
+    builtin_tools: s.builtin_tools ?? true,
+  };
 }
 
 function sameConfig(a: SessionConfig, b: SessionConfig): boolean {
@@ -387,7 +401,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 function parseSessionConfig(body: unknown): SessionConfig {
   if (!isObject(body)) throw new HttpError(400, "bad_request", "expected a JSON object");
-  const { harness, model, cwd, mcp_servers, system_prompt } = body;
+  const { harness, model, cwd, mcp_servers, system_prompt, builtin_tools } = body;
   if (typeof harness !== "string" || !HARNESSES.includes(harness as HarnessName)) {
     throw new HttpError(400, "bad_request", `harness must be one of ${HARNESSES.join(", ")}`);
   }
@@ -401,13 +415,30 @@ function parseSessionConfig(body: unknown): SessionConfig {
   if (system_prompt !== undefined && system_prompt !== null && typeof system_prompt !== "string") {
     throw new HttpError(400, "bad_request", "system_prompt must be a string");
   }
+  if (builtin_tools !== undefined && typeof builtin_tools !== "boolean") {
+    throw new HttpError(400, "bad_request", "builtin_tools must be a boolean");
+  }
+  if (builtin_tools === false && !HARNESS_TOOLS_OFF[harness as HarnessName]) {
+    throw new HttpError(400, "unsupported", `builtin_tools: false is not supported for ${harness} yet`);
+  }
   return {
     harness: harness as HarnessName,
     model: (model as string | undefined) || null,
     cwd,
     mcp_servers: (mcp_servers ?? []) as McpServer[],
     system_prompt: (system_prompt as string | undefined) || null,
+    builtin_tools: builtin_tools !== false,
   };
+}
+
+/** How each harness turns off its own tools, leaving only MCP servers. */
+const HARNESS_TOOLS_OFF: Partial<Record<HarnessName, Record<string, unknown>>> = {
+  "claude-code": { claudeCode: { options: { tools: [] } } },
+};
+
+function harnessMeta(session: SessionConfig): { _meta?: Record<string, unknown> } {
+  if (session.builtin_tools !== false) return {};
+  return { _meta: HARNESS_TOOLS_OFF[session.harness] };
 }
 
 /** ACP's `systemPrompt` in append mode. A harness that doesn't advertise it fails the session. */

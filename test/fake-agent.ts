@@ -15,7 +15,7 @@ import {
   type SessionUpdate,
 } from "@agentclientprotocol/sdk";
 
-type Stored = { cwd: string; model: string; history: { role: "user" | "agent"; text: string }[]; loads: number; system?: string | null };
+type Stored = { cwd: string; model: string; history: { role: "user" | "agent"; text: string }[]; loads: number; system?: string | null; meta?: unknown };
 
 const stateDir = process.env.FAKE_AGENT_STATE_DIR ?? path.join(process.cwd(), ".fake-agent");
 mkdirSync(stateDir, { recursive: true });
@@ -56,7 +56,7 @@ const app = agent({ name: "fake-agent" })
   }))
   .onRequest("session/new", ({ params }) => {
     const sessionId = randomUUID();
-    write(sessionId, { cwd: params.cwd, model: "fake-small", history: [], loads: 0, system: systemText(params.systemPrompt) });
+    write(sessionId, { cwd: params.cwd, model: "fake-small", history: [], loads: 0, system: systemText(params.systemPrompt), meta: params._meta ?? null });
     return { sessionId, configOptions: configOptions("fake-small") };
   })
   .onRequest("session/load", async ({ params, client }) => {
@@ -64,6 +64,7 @@ const app = agent({ name: "fake-agent" })
     const s = read(params.sessionId);
     s.loads += 1;
     s.system = systemText(params.systemPrompt);
+    s.meta = params._meta ?? null;
     write(params.sessionId, s);
     for (const h of s.history) {
       await update(client, params.sessionId, {
@@ -92,6 +93,7 @@ const app = agent({ name: "fake-agent" })
       await update(client, sessionId, chunk("Hello "));
       await update(client, sessionId, chunk(`from fake (model=${s.model} history=${s.history.length} loads=${s.loads})`));
       if (prompt.includes("system")) await update(client, sessionId, chunk(` system=${s.system ?? "none"}`));
+      if (prompt.includes("meta")) await update(client, sessionId, chunk(` meta=${JSON.stringify(s.meta)}`));
       await update(client, sessionId, { sessionUpdate: "tool_call", toolCallId: "call-1", title: "Read README", kind: "read", status: "pending" });
       if (prompt.includes("permission")) {
         const res = await client.request("session/request_permission", {
