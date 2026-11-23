@@ -10,6 +10,7 @@ import type {
   SessionConfigOption,
   SessionNotification,
   StopReason,
+  SystemPrompt,
 } from "@agentclientprotocol/sdk";
 import { HARNESSES, type Config, type HarnessName } from "./config.js";
 import type { EventLog } from "./eventlog.js";
@@ -34,6 +35,7 @@ type SessionConfig = {
   model: string | null;
   cwd: string;
   mcp_servers: McpServer[];
+  system_prompt: string | null;
 };
 
 type PersistedSession = SessionConfig & { acp_session_id: string | null };
@@ -267,13 +269,14 @@ export class Runner {
             sessionId: session.acp_session_id!,
             cwd: session.cwd,
             mcpServers: session.mcp_servers,
+            ...systemPromptParam(self, session),
           });
           options = res.configOptions;
         } finally {
           this.loading = false;
         }
       } else {
-        const res = await self.newSession({ cwd: session.cwd, mcpServers: session.mcp_servers });
+        const res = await self.newSession({ cwd: session.cwd, mcpServers: session.mcp_servers, ...systemPromptParam(self, session) });
         session.acp_session_id = res.sessionId;
         this.persistSession();
         options = res.configOptions;
@@ -361,7 +364,7 @@ async function applyModel(
 }
 
 function configOf(s: SessionConfig): SessionConfig {
-  return { harness: s.harness, model: s.model, cwd: s.cwd, mcp_servers: s.mcp_servers };
+  return { harness: s.harness, model: s.model, cwd: s.cwd, mcp_servers: s.mcp_servers, system_prompt: s.system_prompt ?? null };
 }
 
 function sameConfig(a: SessionConfig, b: SessionConfig): boolean {
@@ -384,7 +387,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 function parseSessionConfig(body: unknown): SessionConfig {
   if (!isObject(body)) throw new HttpError(400, "bad_request", "expected a JSON object");
-  const { harness, model, cwd, mcp_servers } = body;
+  const { harness, model, cwd, mcp_servers, system_prompt } = body;
   if (typeof harness !== "string" || !HARNESSES.includes(harness as HarnessName)) {
     throw new HttpError(400, "bad_request", `harness must be one of ${HARNESSES.join(", ")}`);
   }
@@ -395,12 +398,23 @@ function parseSessionConfig(body: unknown): SessionConfig {
   if (mcp_servers !== undefined && !(Array.isArray(mcp_servers) && mcp_servers.every(isObject))) {
     throw new HttpError(400, "bad_request", "mcp_servers must be an array of ACP McpServer objects");
   }
+  if (system_prompt !== undefined && system_prompt !== null && typeof system_prompt !== "string") {
+    throw new HttpError(400, "bad_request", "system_prompt must be a string");
+  }
   return {
     harness: harness as HarnessName,
     model: (model as string | undefined) || null,
     cwd,
     mcp_servers: (mcp_servers ?? []) as McpServer[],
+    system_prompt: (system_prompt as string | undefined) || null,
   };
+}
+
+/** ACP's `systemPrompt` in append mode. A harness that doesn't advertise it fails the session. */
+function systemPromptParam(harness: Harness, session: SessionConfig): { systemPrompt?: SystemPrompt } {
+  if (!session.system_prompt) return {};
+  if (!harness.supportsSystemPrompt) throw new Error("the harness does not support an appended system prompt");
+  return { systemPrompt: { mode: "append", content: [{ type: "text", text: session.system_prompt }] } };
 }
 
 function parseTurn(body: unknown): { turn_id: string; principal: unknown; prompt: ContentBlock[] } {

@@ -15,7 +15,7 @@ import {
   type SessionUpdate,
 } from "@agentclientprotocol/sdk";
 
-type Stored = { cwd: string; model: string; history: { role: "user" | "agent"; text: string }[]; loads: number };
+type Stored = { cwd: string; model: string; history: { role: "user" | "agent"; text: string }[]; loads: number; system?: string | null };
 
 const stateDir = process.env.FAKE_AGENT_STATE_DIR ?? path.join(process.cwd(), ".fake-agent");
 mkdirSync(stateDir, { recursive: true });
@@ -38,6 +38,7 @@ const configOptions = (model: string): SessionConfigOption[] => [
   },
 ];
 
+const systemText = (p: { mode: string; content: ContentBlock[] } | null | undefined) => (p ? `${p.mode}:${textOf(p.content)}` : null);
 const textOf = (blocks: ContentBlock[]) => blocks.map((b) => (b.type === "text" ? b.text : "")).join("");
 const update = (ctx: AgentContext, sessionId: string, u: SessionUpdate) => ctx.notify("session/update", { sessionId, update: u });
 const chunk = (text: string): SessionUpdate => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
@@ -50,18 +51,19 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 const app = agent({ name: "fake-agent" })
   .onRequest("initialize", () => ({
     protocolVersion: PROTOCOL_VERSION,
-    agentCapabilities: { loadSession: true },
+    agentCapabilities: { loadSession: true, sessionCapabilities: { systemPrompt: {} } },
     agentInfo: { name: "fake-agent", version: "0.0.1" },
   }))
   .onRequest("session/new", ({ params }) => {
     const sessionId = randomUUID();
-    write(sessionId, { cwd: params.cwd, model: "fake-small", history: [], loads: 0 });
+    write(sessionId, { cwd: params.cwd, model: "fake-small", history: [], loads: 0, system: systemText(params.systemPrompt) });
     return { sessionId, configOptions: configOptions("fake-small") };
   })
   .onRequest("session/load", async ({ params, client }) => {
     if (!existsSync(file(params.sessionId))) throw RequestError.invalidParams({ sessionId: params.sessionId }, "unknown session");
     const s = read(params.sessionId);
     s.loads += 1;
+    s.system = systemText(params.systemPrompt);
     write(params.sessionId, s);
     for (const h of s.history) {
       await update(client, params.sessionId, {
@@ -89,6 +91,7 @@ const app = agent({ name: "fake-agent" })
       s.history.push({ role: "user", text: prompt });
       await update(client, sessionId, chunk("Hello "));
       await update(client, sessionId, chunk(`from fake (model=${s.model} history=${s.history.length} loads=${s.loads})`));
+      if (prompt.includes("system")) await update(client, sessionId, chunk(` system=${s.system ?? "none"}`));
       await update(client, sessionId, { sessionUpdate: "tool_call", toolCallId: "call-1", title: "Read README", kind: "read", status: "pending" });
       if (prompt.includes("permission")) {
         const res = await client.request("session/request_permission", {

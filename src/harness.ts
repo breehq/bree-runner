@@ -83,6 +83,11 @@ export class Harness {
     return this.init.agentInfo;
   }
 
+  get supportsSystemPrompt(): boolean {
+    const caps = this.init.agentCapabilities as { sessionCapabilities?: { systemPrompt?: unknown } } | undefined;
+    return caps?.sessionCapabilities?.systemPrompt != null;
+  }
+
   get canLoadSession(): boolean {
     return this.init.agentCapabilities?.loadSession === true;
   }

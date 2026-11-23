@@ -122,6 +122,26 @@ describe("turns", () => {
   });
 });
 
+describe("system prompt", () => {
+  test("is appended on session/new and again on session/load after a restart", async () => {
+    const stateDir = path.join(tempDir("runner"), "state");
+    const first = await setup({}, stateDir);
+    const body = { harness: "claude-code", cwd: first.cwd, system_prompt: "You are the front agent." };
+    assert.equal((await first.c.req("PUT", "/v0/session", body)).status, 200);
+    assert.equal((await first.c.req("PUT", "/v0/session", { ...body, system_prompt: "other" })).status, 409);
+    await first.c.req("POST", "/v0/turns", { turn_id: "s1", principal, prompt: text("system?") });
+    const { all } = await first.c.waitFor((e) => e.type === "turn_completed");
+    assert.match(agentText(all), /system=append:You are the front agent\.$/);
+
+    await first.r.kill();
+    const second = await setup({}, stateDir);
+    await second.c.req("GET", "/healthz");
+    await second.c.req("POST", "/v0/turns", { turn_id: "s2", principal, prompt: text("system again?") });
+    const after2 = await second.c.waitFor((e) => e.type === "turn_completed" && e.turn_id === "s2");
+    assert.match(agentText(after2.all.filter((e) => e.turn_id === "s2")), /loads=1\) system=append:You are the front agent\.$/);
+  });
+});
+
 describe("permissions", () => {
   test("the core answers a permission request", async () => {
     const { c, cwd } = await setup();
