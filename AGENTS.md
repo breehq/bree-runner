@@ -25,4 +25,4 @@ Never receives credentials. TypeScript on Node 22: the ACP adapters are Node pro
 
 ## Status
 
-First prototype: the v0 protocol works end to end against a fake agent, and both real adapters start and open sessions. Not yet: the harness's MCP connection to the tool gateway beyond passing `mcp_servers` through, the placeholder model credential, egress CA trust, WebSocket.
+First prototype: the v0 protocol works end to end against a fake agent, and both real adapters start and open sessions. Not yet: the harness's MCP connection to the tool gateway beyond passing `mcp_servers` through, egress CA trust, WebSocket.

@@ -35,10 +35,16 @@ export class Harness {
     readonly init: InitializeResponse,
   ) {}
 
-  static async start(command: string[], cwd: string, clientInfo: ClientInfo, handlers: HarnessHandlers): Promise<Harness> {
+  static async start(
+    command: string[],
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    clientInfo: ClientInfo,
+    handlers: HarnessHandlers,
+  ): Promise<Harness> {
     const [bin, ...args] = command;
     if (!bin) throw new Error("empty harness command");
-    const child = spawn(bin, args, { cwd, stdio: ["pipe", "pipe", "inherit"] });
+    const child = spawn(bin, args, { cwd, env, stdio: ["pipe", "pipe", "inherit"] });
     const spawned = new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);
       child.once("error", reject);

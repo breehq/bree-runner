@@ -161,6 +161,17 @@ describe("builtin tools", () => {
   });
 });
 
+describe("model credential", () => {
+  test("the harness gets only the session's credential variable, as a placeholder", async () => {
+    const { c, cwd } = await setup({ ANTHROPIC_API_KEY: "sk-real-leaked", OPENAI_API_KEY: "sk-other" });
+    assert.equal((await c.req("PUT", "/v0/session", { harness: "claude-code", cwd, model_credential: "openai_api_key" })).status, 400);
+    assert.equal((await c.req("PUT", "/v0/session", { harness: "claude-code", cwd, model_credential: "anthropic_oauth_token" })).status, 200);
+    await c.req("POST", "/v0/turns", { turn_id: "k1", principal, prompt: text("credential?") });
+    const { all } = await c.waitFor((e) => e.type === "turn_completed");
+    assert.match(agentText(all), /env=CLAUDE_CODE_OAUTH_TOKEN:placeholder$/);
+  });
+});
+
 describe("permissions", () => {
   test("the core answers a permission request", async () => {
     const { c, cwd } = await setup();

@@ -94,6 +94,10 @@ const app = agent({ name: "fake-agent" })
       await update(client, sessionId, chunk(`from fake (model=${s.model} history=${s.history.length} loads=${s.loads})`));
       if (prompt.includes("system")) await update(client, sessionId, chunk(` system=${s.system ?? "none"}`));
       if (prompt.includes("meta")) await update(client, sessionId, chunk(` meta=${JSON.stringify(s.meta)}`));
+      if (prompt.includes("credential")) {
+        const vars = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"].filter((v) => process.env[v] !== undefined);
+        await update(client, sessionId, chunk(` env=${vars.map((v) => `${v}:${process.env[v]}`).join(",") || "none"}`));
+      }
       await update(client, sessionId, { sessionUpdate: "tool_call", toolCallId: "call-1", title: "Read README", kind: "read", status: "pending" });
       if (prompt.includes("permission")) {
         const res = await client.request("session/request_permission", {

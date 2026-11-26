@@ -37,7 +37,33 @@ type SessionConfig = {
   mcp_servers: McpServer[];
   system_prompt: string | null;
   builtin_tools: boolean;
+  model_credential: ModelCredential | null;
 };
+
+/**
+ * How the organization pays for models. The harness gets the matching variable
+ * with a placeholder; the egress gateway injects the real credential (ADR 0012).
+ */
+type ModelCredential = "anthropic_api_key" | "anthropic_oauth_token" | "openai_api_key";
+
+const CREDENTIAL_ENV: Record<ModelCredential, string> = {
+  anthropic_api_key: "ANTHROPIC_API_KEY",
+  anthropic_oauth_token: "CLAUDE_CODE_OAUTH_TOKEN",
+  openai_api_key: "OPENAI_API_KEY",
+};
+
+const HARNESS_CREDENTIALS: Record<HarnessName, ModelCredential[]> = {
+  "claude-code": ["anthropic_api_key", "anthropic_oauth_token"],
+  codex: ["openai_api_key"],
+};
+
+/** The harness's environment: the runner's, with only the session's credential variable, as a placeholder. */
+export function harnessEnv(base: NodeJS.ProcessEnv, credential: ModelCredential | null): NodeJS.ProcessEnv {
+  const env = { ...base };
+  for (const name of Object.values(CREDENTIAL_ENV)) delete env[name];
+  if (credential) env[CREDENTIAL_ENV[credential]] = "placeholder";
+  return env;
+}
 
 type PersistedSession = SessionConfig & { acp_session_id: string | null };
 
@@ -256,7 +282,8 @@ export class Runner {
     let self: Harness | undefined;
     try {
       mkdirSync(session.cwd, { recursive: true });
-      self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, this.clientInfo, {
+      const env = harnessEnv(process.env, session.model_credential ?? null);
+      self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, env, this.clientInfo, {
         onUpdate: (params) => this.onUpdate(params),
         onPermission: (params, signal) => this.onPermission(params, signal),
         onExit: (code, signal) => this.onHarnessExit(self, code, signal),
@@ -378,6 +405,7 @@ function configOf(s: SessionConfig): SessionConfig {
     mcp_servers: s.mcp_servers,
     system_prompt: s.system_prompt ?? null,
     builtin_tools: s.builtin_tools ?? true,
+    model_credential: s.model_credential ?? null,
   };
 }
 
@@ -401,7 +429,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 function parseSessionConfig(body: unknown): SessionConfig {
   if (!isObject(body)) throw new HttpError(400, "bad_request", "expected a JSON object");
-  const { harness, model, cwd, mcp_servers, system_prompt, builtin_tools } = body;
+  const { harness, model, cwd, mcp_servers, system_prompt, builtin_tools, model_credential } = body;
   if (typeof harness !== "string" || !HARNESSES.includes(harness as HarnessName)) {
     throw new HttpError(400, "bad_request", `harness must be one of ${HARNESSES.join(", ")}`);
   }
@@ -418,6 +446,13 @@ function parseSessionConfig(body: unknown): SessionConfig {
   if (builtin_tools !== undefined && typeof builtin_tools !== "boolean") {
     throw new HttpError(400, "bad_request", "builtin_tools must be a boolean");
   }
+  if (
+    model_credential !== undefined &&
+    model_credential !== null &&
+    !HARNESS_CREDENTIALS[harness as HarnessName].includes(model_credential as ModelCredential)
+  ) {
+    throw new HttpError(400, "bad_request", `model_credential ${JSON.stringify(model_credential)} doesn't work with ${harness}`);
+  }
   if (builtin_tools === false && !HARNESS_TOOLS_OFF[harness as HarnessName]) {
     throw new HttpError(400, "unsupported", `builtin_tools: false is not supported for ${harness} yet`);
   }
@@ -428,6 +463,7 @@ function parseSessionConfig(body: unknown): SessionConfig {
     mcp_servers: (mcp_servers ?? []) as McpServer[],
     system_prompt: (system_prompt as string | undefined) || null,
     builtin_tools: builtin_tools !== false,
+    model_credential: (model_credential as ModelCredential | undefined) ?? null,
   };
 }
 
