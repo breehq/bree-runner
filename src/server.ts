@@ -4,8 +4,9 @@ import type { Config } from "./config.js";
 import type { EventLog } from "./eventlog.js";
 import { log } from "./log.js";
 import { HttpError, type Runner } from "./runner.js";
+import type { Workload } from "./workload.js";
 
-type Deps = { config: Config; auth: Authenticator; events: EventLog; runner: Runner };
+type Deps = { config: Config; auth: Authenticator; events: EventLog; runner: Runner; workload: Workload };
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   const json = JSON.stringify(body);
@@ -88,6 +89,12 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Pro
     send(res, r.status, r.body);
   } else if (p === "/v0/events" && method === "GET") {
     streamEvents(req, res, url, deps);
+  } else if (p === "/v0/services" && method === "POST") {
+    send(res, 200, await deps.workload.startServices(await readJson(req, deps.config.maxBodyBytes)));
+  } else if (p === "/v0/services" && method === "GET") {
+    send(res, 200, deps.workload.status());
+  } else if (p === "/v0/exec" && method === "POST") {
+    send(res, 200, await deps.workload.exec(await readJson(req, deps.config.maxBodyBytes)));
   } else if ((m = p.match(/^\/v0\/permissions\/([^/]+)$/)) && method === "POST") {
     send(res, 200, deps.runner.answerPermission(decodeURIComponent(m[1]!), await readJson(req, deps.config.maxBodyBytes)));
   } else {

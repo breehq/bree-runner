@@ -172,6 +172,34 @@ describe("model credential", () => {
   });
 });
 
+describe("workload", () => {
+  test("services start and stay up; exec runs commands; both need a token", async () => {
+    const { r, c, stateDir } = await setup();
+    const marker = path.join(stateDir, "..", "ready-marker");
+    assert.equal((await fetch(`${r.base}/v0/exec`, { method: "POST", body: "{}" })).status, 401);
+
+    const started = await c.req("POST", "/v0/services", {
+      services: { db: { run: `sleep 0.3 && touch ${marker} && sleep 600`, ready: `test -f ${marker}` } },
+    });
+    assert.equal(started.status, 200);
+    assert.deepEqual(started.body.services.db, { ready: true, exited: null });
+
+    const again = await c.req("POST", "/v0/services", { services: { db: { run: "exit 1", ready: "true" } } });
+    assert.deepEqual(again.body.services.db, { ready: true, exited: null }, "a running service isn't restarted");
+
+    const dies = await c.req("POST", "/v0/services", { services: { broken: { run: "exit 3", ready: "false" } } });
+    assert.equal(dies.status, 502);
+    assert.equal(dies.body.error, "service_exited");
+
+    const ok = await c.req("POST", "/v0/exec", { command: "echo seeded $ROWS && exit 0", env: { ROWS: "42" } });
+    assert.equal(ok.body.exit_code, 0);
+    assert.match(ok.body.output, /seeded 42/);
+    const bad = await c.req("POST", "/v0/exec", { command: "echo nope >&2; exit 7" });
+    assert.equal(bad.body.exit_code, 7);
+    assert.match(bad.body.output, /nope/);
+  });
+});
+
 describe("permissions", () => {
   test("the core answers a permission request", async () => {
     const { c, cwd } = await setup();

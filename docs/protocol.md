@@ -31,6 +31,9 @@ The runner verifies the token against the core's public key from its template. A
 | `POST /v0/turns/{turn_id}/cancel` | Cancel through ACP `session/cancel`. Idempotent. |
 | `GET /v0/events?after=<seq>&wait=<s>` | The **event log** from `seq` onward, as NDJSON, streamed until `wait` expires (at most 60 s). The client reconnects with the last `seq` it saw. |
 | `POST /v0/permissions/{request_id}` | Answers a harness permission request with an option id. |
+| `POST /v0/services` | Starts an environment's services, `{"services": {name: {run, ready, env}}}`, unless they're already running, and waits until each `ready` command exits 0 (up to 2 minutes). They run detached, beside the harness, so a snapshot captures them. 502 `service_exited` if one exits first, 504 `service_not_ready` if one isn't ready in time. |
+| `GET /v0/services` | Each service's state: `ready` and `exited`. |
+| `POST /v0/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0016). |
 
 Errors are JSON, `{"error": "<code>", "message": "…"}`, plus fields named below.
 

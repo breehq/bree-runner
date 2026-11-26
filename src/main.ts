@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { Workload } from "./workload.js";
 import { readFileSync } from "node:fs";
 import { Authenticator } from "./auth.js";
 import { ConfigError, loadConfig } from "./config.js";
@@ -25,7 +26,7 @@ async function main(): Promise<void> {
   const runner = new Runner(config, events, { name: "bree-runner", version: pkg.version });
   runner.recover();
 
-  const server = createRunnerServer({ config, auth, events, runner });
+  const server = createRunnerServer({ config, auth, events, runner, workload: new Workload() });
   server.listen(config.port, config.host, () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : config.port;
