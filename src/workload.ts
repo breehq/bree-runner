@@ -1,16 +1,18 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
+import { connect } from "node:net";
 import { log } from "./log.js";
 import { HttpError } from "./runner.js";
 
 /**
  * A workspace's own processes, beside the harness (ADR 0016): an environment's
  * services, started and kept running so a snapshot captures them, and commands
- * such as the warm stage's migrations and seeds.
+ * such as the warm stage's migrations and seeds. A service without `run` is a
+ * container beside the workspace (ADR 0021): the runner only waits for it.
  */
 
-type ServiceSpec = { run: string; ready: string; env?: Record<string, string> };
-type ServiceState = { spec: ServiceSpec; child: ChildProcess; ready: boolean; exited: number | null };
+type ServiceSpec = { run?: string; ready?: string; port?: number; env?: Record<string, string> };
+type ServiceState = { spec: ServiceSpec; child: ChildProcess | null; ready: boolean; exited: number | null };
 
 const READY_TIMEOUT_MS = 120_000;
 const WORKDIR = existsSync("/workspace") ? "/workspace" : process.cwd();
@@ -60,6 +62,35 @@ export function runCommand(command: string, opts: { env?: Record<string, string>
   });
 }
 
+function parseService(name: string, raw: unknown): ServiceSpec {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const spec: ServiceSpec = { env: parseEnv(r.env, `${name}.env`) };
+  if (r.run !== undefined) spec.run = str(r.run, `${name}.run`);
+  if (r.ready !== undefined) spec.ready = str(r.ready, `${name}.ready`);
+  if (r.port !== undefined) {
+    if (!Number.isInteger(r.port) || (r.port as number) < 1 || (r.port as number) > 65535) {
+      throw new HttpError(400, "bad_request", `${name}.port must be a port number`);
+    }
+    spec.port = r.port as number;
+  }
+  if (!spec.ready && !spec.port) throw new HttpError(400, "bad_request", `${name} needs ready or port`);
+  return spec;
+}
+
+/** Whether something accepts TCP connections on localhost:port. */
+function accepts(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host: "127.0.0.1", port });
+    const done = (ok: boolean) => {
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(2_000, () => done(false));
+    socket.once("connect", () => done(true));
+    socket.once("error", () => done(false));
+  });
+}
+
 export class Workload {
   private services = new Map<string, ServiceState>();
 
@@ -71,11 +102,11 @@ export class Workload {
     const specs = (body as { services: Record<string, unknown> }).services;
     for (const [name, raw] of Object.entries(specs)) {
       if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name)) throw new HttpError(400, "bad_request", `invalid service name ${name}`);
-      const r = raw as Record<string, unknown>;
-      const spec: ServiceSpec = { run: str(r?.run, `${name}.run`), ready: str(r?.ready, `${name}.ready`), env: parseEnv(r?.env, `${name}.env`) };
+      const spec = parseService(name, raw);
       const current = this.services.get(name);
       if (current && current.exited === null) continue;
-      this.start(name, spec);
+      if (spec.run) this.start(name, spec);
+      else this.services.set(name, { spec, child: null, ready: false, exited: null });
     }
     await Promise.all(Object.keys(specs).map((name) => this.waitReady(name)));
     return this.status();
@@ -88,7 +119,7 @@ export class Workload {
   }
 
   private start(name: string, spec: ServiceSpec): void {
-    const child = spawn("/bin/sh", ["-c", spec.run], {
+    const child = spawn("/bin/sh", ["-c", spec.run!], {
       cwd: WORKDIR,
       env: { ...process.env, ...spec.env },
       stdio: ["ignore", "pipe", "pipe"],
@@ -114,8 +145,7 @@ export class Workload {
     const deadline = Date.now() + READY_TIMEOUT_MS;
     while (Date.now() < deadline) {
       if (s.exited !== null) throw new HttpError(502, "service_exited", `service ${name} exited with ${s.exited} before it was ready`);
-      const check = await runCommand(s.spec.ready, { env: s.spec.env, timeoutMs: 10_000 });
-      if (check.exit_code === 0) {
+      if (await this.isReady(s.spec)) {
         s.ready = true;
         log("info", "service ready", { service: name });
         return;
@@ -123,6 +153,12 @@ export class Workload {
       await new Promise((r) => setTimeout(r, 500));
     }
     throw new HttpError(504, "service_not_ready", `service ${name} wasn't ready within ${READY_TIMEOUT_MS / 1000}s`);
+  }
+
+  private async isReady(spec: ServiceSpec): Promise<boolean> {
+    if (spec.port && !(await accepts(spec.port))) return false;
+    if (spec.ready) return (await runCommand(spec.ready, { env: spec.env, timeoutMs: 10_000 })).exit_code === 0;
+    return true;
   }
 
   /** Runs one command to completion, such as the warm stage's. */

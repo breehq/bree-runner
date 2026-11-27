@@ -32,7 +32,7 @@ The runner verifies the token against the core's public key from its template. A
 | `POST /v1/acp` | One JSON-RPC message for the harness: a request, a notification, or the answer to one of the harness's requests. 202; the answer, if any, arrives in the log. |
 | `GET /v1/log?after=<seq>&wait=<s>` | The **log** from `seq` onward, as NDJSON, streamed until `wait` expires (at most 60 s). The client reconnects with the last `seq` it saw. |
 | `PUT /v1/git` | Who commits are by: `{name, email}`, or `null` for nobody. |
-| `POST /v1/services` | Starts an environment's services, `{"services": {name: {run, ready, env}}}`, unless they're already running, and waits until each `ready` command exits 0 (up to 2 minutes). They run detached, beside the harness, so a snapshot captures them. 502 `service_exited` if one exits first, 504 `service_not_ready` if one isn't ready in time. |
+| `POST /v1/services` | Starts an environment's services, `{"services": {name: {run, ready, port, env}}}`, unless they're already running, and waits until each is ready: its `ready` command exits 0 and its `port` on localhost accepts connections (up to 2 minutes). They run detached, beside the harness, so a snapshot captures them. A service without `run` is a container beside the workspace (ADR 0021): the runner only waits for it. 502 `service_exited` if a started service exits first, 504 `service_not_ready` if one isn't ready in time. |
 | `GET /v1/services` | Each service's state: `ready` and `exited`. |
 | `POST /v1/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0016). |
 

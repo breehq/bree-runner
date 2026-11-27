@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { generateKeyPair } from "jose";
@@ -218,6 +219,29 @@ describe("workload", () => {
     const bad = await c.req("POST", "/v1/exec", { command: "echo nope >&2; exit 7" });
     assert.equal(bad.body.exit_code, 7);
     assert.match(bad.body.output, /nope/);
+  });
+});
+
+describe("image services", () => {
+  test("the runner doesn't start them; it waits until their port accepts connections", async () => {
+    const { c } = await setup();
+    const listener = createServer((sock) => sock.end());
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const port = (listener.address() as AddressInfo).port;
+    listener.close();
+
+    const waiting = c.req("POST", "/v1/services", { services: { pg: { port } } });
+    await new Promise((r) => setTimeout(r, 700));
+    const server = createServer((sock) => sock.end());
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+    try {
+      const res = await waiting;
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      assert.deepEqual(res.body.services.pg, { ready: true, exited: null });
+      assert.equal((await c.req("POST", "/v1/services", { services: { pg: {} } })).status, 400, "needs ready or port");
+    } finally {
+      server.close();
+    }
   });
 });
 
