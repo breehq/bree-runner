@@ -14,6 +14,7 @@ import type {
 } from "@agentclientprotocol/sdk";
 import { HARNESSES, type Config, type HarnessName } from "./config.js";
 import type { EventLog } from "./eventlog.js";
+import { writeGitConfig, type GitIdentity } from "./gitconfig.js";
 import { Harness, type ClientInfo } from "./harness.js";
 import { log } from "./log.js";
 
@@ -57,11 +58,15 @@ const HARNESS_CREDENTIALS: Record<HarnessName, ModelCredential[]> = {
   codex: ["openai_api_key"],
 };
 
-/** The harness's environment: the runner's, with only the session's credential variable, as a placeholder. */
-export function harnessEnv(base: NodeJS.ProcessEnv, credential: ModelCredential | null): NodeJS.ProcessEnv {
+/**
+ * The harness's environment: the runner's, with only the session's credential
+ * variable, as a placeholder, and git reading the config the runner writes each turn.
+ */
+export function harnessEnv(base: NodeJS.ProcessEnv, credential: ModelCredential | null, gitConfig: string): NodeJS.ProcessEnv {
   const env = { ...base };
   for (const name of Object.values(CREDENTIAL_ENV)) delete env[name];
   if (credential) env[CREDENTIAL_ENV[credential]] = "placeholder";
+  env.GIT_CONFIG_GLOBAL = gitConfig;
   return env;
 }
 
@@ -101,6 +106,7 @@ export class Runner {
   private readonly pending = new Map<string, PendingPermission>();
   private readonly resolved = new Map<string, Outcome>();
   private readonly sessionFile: string;
+  private readonly gitConfig: string;
 
   constructor(
     private readonly config: Config,
@@ -108,6 +114,7 @@ export class Runner {
     private readonly clientInfo: ClientInfo,
   ) {
     this.sessionFile = path.join(config.stateDir, "session.json");
+    this.gitConfig = path.join(config.stateDir, "gitconfig");
   }
 
   /** Rebuilds state from disk after a (cold) start. */
@@ -194,6 +201,7 @@ export class Runner {
       principal: req.principal,
       prompt: req.prompt,
     });
+    writeGitConfig(this.gitConfig, req.git);
     const turn: Turn = { turn_id: req.turn_id, state: "running", started_seq: started.seq };
     this.turns.set(turn.turn_id, turn);
     this.activeTurnId = turn.turn_id;
@@ -282,7 +290,8 @@ export class Runner {
     let self: Harness | undefined;
     try {
       mkdirSync(session.cwd, { recursive: true });
-      const env = harnessEnv(process.env, session.model_credential ?? null);
+      if (!this.activeTurnId) writeGitConfig(this.gitConfig, null);
+      const env = harnessEnv(process.env, session.model_credential ?? null, this.gitConfig);
       self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, env, this.clientInfo, {
         onUpdate: (params) => this.onUpdate(params),
         onPermission: (params, signal) => this.onPermission(params, signal),
@@ -484,7 +493,7 @@ function systemPromptParam(harness: Harness, session: SessionConfig): { systemPr
   return { systemPrompt: { mode: "append", content: [{ type: "text", text: session.system_prompt }] } };
 }
 
-function parseTurn(body: unknown): { turn_id: string; principal: unknown; prompt: ContentBlock[] } {
+function parseTurn(body: unknown): { turn_id: string; principal: unknown; prompt: ContentBlock[]; git: GitIdentity | null } {
   if (!isObject(body)) throw new HttpError(400, "bad_request", "expected a JSON object");
   const { turn_id, principal, prompt } = body;
   if (typeof turn_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(turn_id)) {
@@ -496,5 +505,15 @@ function parseTurn(body: unknown): { turn_id: string; principal: unknown; prompt
   if (!Array.isArray(prompt) || prompt.length === 0 || !prompt.every(isObject)) {
     throw new HttpError(400, "bad_request", "prompt must be a non-empty array of ACP content blocks");
   }
-  return { turn_id, principal, prompt: prompt as ContentBlock[] };
+  return { turn_id, principal, prompt: prompt as ContentBlock[], git: parseGitIdentity(body.git) };
+}
+
+function parseGitIdentity(value: unknown): GitIdentity | null {
+  if (value === undefined || value === null) return null;
+  const ok = (s: unknown): s is string =>
+    typeof s === "string" && s.length > 0 && s.length <= 256 && !/[\x00-\x1f\x7f]/.test(s);
+  if (!isObject(value) || !ok(value.name) || !ok(value.email)) {
+    throw new HttpError(400, "bad_request", "git must be {name, email}: non-empty, without control characters");
+  }
+  return { name: value.name, email: value.email };
 }

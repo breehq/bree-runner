@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -169,6 +170,34 @@ describe("model credential", () => {
     await c.req("POST", "/v0/turns", { turn_id: "k1", principal, prompt: text("credential?") });
     const { all } = await c.waitFor((e) => e.type === "turn_completed");
     assert.match(agentText(all), /env=CLAUDE_CODE_OAUTH_TOKEN:placeholder$/);
+  });
+});
+
+describe("git identity", () => {
+  test("each turn's commits are by its principal, and git never guesses one", async () => {
+    const { c, cwd, stateDir } = await setup();
+    assert.equal((await c.req("PUT", "/v0/session", { harness: "claude-code", cwd })).status, 200);
+    const gitconfig = path.join(stateDir, "gitconfig");
+    const read = (key: string) => {
+      const r = spawnSync("git", ["config", "--global", key], { env: { ...process.env, GIT_CONFIG_GLOBAL: gitconfig } });
+      return r.status === 0 ? r.stdout.toString().trim() : null;
+    };
+
+    const ada = { name: 'Ada "the" Lovelace', email: "1+ada@users.noreply.github.com" };
+    await c.req("POST", "/v0/turns", { turn_id: "g1", principal, prompt: text("gitconfig?"), git: ada });
+    const { all } = await c.waitFor((e) => e.type === "turn_completed" && e.turn_id === "g1");
+    assert.match(agentText(all.filter((e) => e.turn_id === "g1")), new RegExp(`gitconfig=${gitconfig}$`));
+    assert.equal(read("user.name"), ada.name);
+    assert.equal(read("user.email"), ada.email);
+    assert.equal(read("user.useConfigOnly"), "true");
+
+    await c.req("POST", "/v0/turns", { turn_id: "g2", principal, prompt: text("hi") });
+    await c.waitFor((e) => e.type === "turn_completed" && e.turn_id === "g2");
+    assert.equal(read("user.email"), null, "a turn without an identity doesn't inherit the last one");
+    assert.equal(read("user.useConfigOnly"), "true");
+
+    const bad = await c.req("POST", "/v0/turns", { turn_id: "g3", principal, prompt: text("hi"), git: { name: "x\n[core]", email: "e" } });
+    assert.equal(bad.status, 400);
   });
 });
 
