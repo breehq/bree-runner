@@ -76,27 +76,23 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Pro
     throw err;
   }
 
-  let m: RegExpMatchArray | null;
-  if (p === "/v0/info" && method === "GET") {
+  if (p === "/v1/info" && method === "GET") {
     send(res, 200, deps.runner.info());
-  } else if (p === "/v0/session" && method === "PUT") {
+  } else if (p === "/v1/session" && method === "PUT") {
     send(res, 200, await deps.runner.configureSession(await readJson(req, deps.config.maxBodyBytes)));
-  } else if (p === "/v0/turns" && method === "POST") {
-    const r = deps.runner.startTurn(await readJson(req, deps.config.maxBodyBytes));
+  } else if (p === "/v1/acp" && method === "POST") {
+    const r = await deps.runner.send(await readJson(req, deps.config.maxBodyBytes));
     send(res, r.status, r.body);
-  } else if ((m = p.match(/^\/v0\/turns\/([^/]+)\/cancel$/)) && method === "POST") {
-    const r = await deps.runner.cancelTurn(decodeURIComponent(m[1]!));
-    send(res, r.status, r.body);
-  } else if (p === "/v0/events" && method === "GET") {
+  } else if (p === "/v1/log" && method === "GET") {
     streamEvents(req, res, url, deps);
-  } else if (p === "/v0/services" && method === "POST") {
+  } else if (p === "/v1/git" && method === "PUT") {
+    send(res, 200, deps.runner.setGit(await readJson(req, deps.config.maxBodyBytes)));
+  } else if (p === "/v1/services" && method === "POST") {
     send(res, 200, await deps.workload.startServices(await readJson(req, deps.config.maxBodyBytes)));
-  } else if (p === "/v0/services" && method === "GET") {
+  } else if (p === "/v1/services" && method === "GET") {
     send(res, 200, deps.workload.status());
-  } else if (p === "/v0/exec" && method === "POST") {
+  } else if (p === "/v1/exec" && method === "POST") {
     send(res, 200, await deps.workload.exec(await readJson(req, deps.config.maxBodyBytes)));
-  } else if ((m = p.match(/^\/v0\/permissions\/([^/]+)$/)) && method === "POST") {
-    send(res, 200, deps.runner.answerPermission(decodeURIComponent(m[1]!), await readJson(req, deps.config.maxBodyBytes)));
   } else {
     throw new HttpError(404, "not_found", `${method} ${p}`);
   }

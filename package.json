@@ -13,11 +13,10 @@
     "build": "tsc -p .",
     "start": "node dist/src/main.js",
     "test": "node --test --test-concurrency=1 \"dist/test/**/*.test.js\"",
-    "smoke": "node dist/scripts/smoke.js",
-    "drive": "node dist/scripts/drive.js"
+    "smoke": "node dist/scripts/smoke.js"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.7.0",
+    "@agentclientprotocol/sdk": "2.12.0",
     "jose": "6.2.17"
   },
   "devDependencies": {

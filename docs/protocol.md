@@ -1,12 +1,14 @@
-# Core ↔ runner protocol, v0 (draft)
+# Core ↔ runner protocol, v1
 
 The core talks to a session's runner over HTTP, through Agent Substrate's router, on port 80. Every request carries `ate-target-actor: <atespace>/<actor>`. A request to a suspended actor resumes it.
 
+The runner is a bridge for ACP v2 (ADR 0020). It speaks ACP to the harness over stdio, owns the ACP session's lifecycle, and passes everything else through: the core sends JSON-RPC messages for the harness, and reads everything on the wire from a log.
+
 ## Design constraints
 
-- **Connections break.** The router caps how long a stream can last, and a suspend breaks open connections. No state lives only in a connection. Every operation is either idempotent or keyed.
+- **Connections break.** The router caps how long a stream can last, and a suspend breaks open connections. No state lives only in a connection: answers arrive in the log, never in an HTTP response, and every operation is idempotent or keyed.
 - **No secrets in the sandbox.** The runner verifies the core's requests with a **public key**. It never holds a shared secret.
-- **ACP stays ACP.** The runner relays ACP `session/update` payloads unchanged. It doesn't invent a second schema for agent output.
+- **ACP stays ACP.** Messages are relayed and logged verbatim. The runner adds no schema of its own for agent output, and it doesn't interpret the messages it forwards.
 
 ## Authentication
 
@@ -16,7 +18,7 @@ Each request carries `Authorization: Bearer <JWT>`, signed by the core:
 - `exp` ≤ 5 minutes
 - `jti`, which the runner rejects on reuse within the token's lifetime
 
-One algorithm is accepted (EdDSA by default). `exp`, `jti` and `aud` are required, and a token whose `exp` is more than 5 minutes out is rejected. Every request needs a fresh token, including each reconnect to `/v0/events`.
+One algorithm is accepted (EdDSA by default). `exp`, `jti` and `aud` are required, and a token whose `exp` is more than 5 minutes out is rejected. Every request needs a fresh token, including each reconnect to `/v1/log`.
 
 The runner verifies the token against the core's public key from its template. Anything that fails verification gets a 401. The router's mTLS allowlist proves the caller is *a* trusted client. The JWT proves the core meant *this* session.
 
@@ -24,95 +26,89 @@ The runner verifies the token against the core's public key from its template. A
 
 | Method and path | Purpose |
 |---|---|
-| `GET /healthz` | The wakeup probe. Returns 200 once the runner is serving. Each call records a **wake**, and after a cold boot it restarts the harness from on-disk state. No auth: it carries no data. |
-| `GET /v0/info` | Protocol versions supported, runner version, harness and version, wake count, session state, last event `seq`. |
-| `PUT /v0/session` | Configure the session: `harness` (`claude-code` or `codex`), `model`, `cwd`, MCP servers (the tool gateway's URL; the auth header is injected by egress), a `system_prompt` to append, `builtin_tools`, and `model_credential`. Idempotent. Creates or loads the ACP session. |
-| `POST /v0/turns` | Start a turn: `{turn_id, principal: {id, display_name}, prompt: [ACP content blocks]}`. `turn_id` is the idempotency key, so a repeat returns the same result. Returns 202, or 409 with the active `turn_id` if another turn is running. The principal is for context only: it confers no authority in the sandbox. Optional `git: {name, email}` is who the turn's commits are by (ADR 0017): the runner writes it to the harness's global git config (`GIT_CONFIG_GLOBAL`) for this turn, and without it git refuses to commit rather than guess an identity. |
-| `POST /v0/turns/{turn_id}/cancel` | Cancel through ACP `session/cancel`. Idempotent. |
-| `GET /v0/events?after=<seq>&wait=<s>` | The **event log** from `seq` onward, as NDJSON, streamed until `wait` expires (at most 60 s). The client reconnects with the last `seq` it saw. |
-| `POST /v0/permissions/{request_id}` | Answers a harness permission request with an option id. |
-| `POST /v0/services` | Starts an environment's services, `{"services": {name: {run, ready, env}}}`, unless they're already running, and waits until each `ready` command exits 0 (up to 2 minutes). They run detached, beside the harness, so a snapshot captures them. 502 `service_exited` if one exits first, 504 `service_not_ready` if one isn't ready in time. |
-| `GET /v0/services` | Each service's state: `ready` and `exited`. |
-| `POST /v0/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0016). |
+| `GET /healthz` | The wakeup probe. Returns 200 once the runner is serving. Each call records a **wake**, and after a cold boot it restarts the harness and resumes the session. No auth: it carries no data. |
+| `GET /v1/info` | Protocol versions, the runner's version, the harness and its ACP `info` and `capabilities`, harness and session state, the ACP session id, wake count, last `seq`. |
+| `PUT /v1/session` | Configures the session and opens it. Idempotent. |
+| `POST /v1/acp` | One JSON-RPC message for the harness: a request, a notification, or the answer to one of the harness's requests. 202; the answer, if any, arrives in the log. |
+| `GET /v1/log?after=<seq>&wait=<s>` | The **log** from `seq` onward, as NDJSON, streamed until `wait` expires (at most 60 s). The client reconnects with the last `seq` it saw. |
+| `PUT /v1/git` | Who commits are by: `{name, email}`, or `null` for nobody. |
+| `POST /v1/services` | Starts an environment's services, `{"services": {name: {run, ready, env}}}`, unless they're already running, and waits until each `ready` command exits 0 (up to 2 minutes). They run detached, beside the harness, so a snapshot captures them. 502 `service_exited` if one exits first, 504 `service_not_ready` if one isn't ready in time. |
+| `GET /v1/services` | Each service's state: `ready` and `exited`. |
+| `POST /v1/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0016). |
 
 Errors are JSON, `{"error": "<code>", "message": "…"}`, plus fields named below.
 
 ### `GET /healthz`
 
-Returns `{"ok": true, "wake_count": n}` at once. If a session is configured and the harness isn't running, it starts the harness in the background and `session/load`s the session; `harness_restarted` marks when that finishes. The probe doesn't wait for it, because Substrate's probe gives each attempt 250 ms. A turn that arrives meanwhile waits for the harness.
+Returns `{"ok": true, "wake_count": n}` at once. If a session is configured and the harness isn't running, it starts the harness in the background and resumes the session; `harness_started` marks when that finishes. The probe doesn't wait for it, because Substrate's probe gives each attempt 250 ms. A message that arrives meanwhile waits for the harness.
 
-### `PUT /v0/session`
+### `PUT /v1/session`
 
 ```json
 {"harness": "claude-code", "model": "sonnet", "cwd": "/workspace", "mcp_servers": [/* ACP McpServer objects, verbatim */], "system_prompt": "You are Bree's front agent…"}
 ```
 
-`model`, `mcp_servers` and `system_prompt` are optional. The system prompt goes to the harness as ACP `systemPrompt` in `append` mode, on `session/new` and on every `session/load`; a harness that doesn't advertise `sessionCapabilities.systemPrompt` fails the request. `builtin_tools: false` (default `true`) turns off the harness's own tools, such as its shell and file editing, leaving only the MCP servers: for Claude Code it sets the SDK's `tools` to none through ACP `_meta.claudeCode.options`. A harness the runner can't do this for gets 400 `unsupported` (Codex, for now). `model_credential` says how the organization pays for models: `anthropic_api_key`, `anthropic_oauth_token` (Claude Code) or `openai_api_key` (Codex); another value for the harness gets 400. The harness starts with only the matching variable (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `OPENAI_API_KEY`) set to `placeholder`, and with any other credential variable in the runner's environment removed; the egress gateway injects the real value (ADR 0012). The model is set through the ACP session config option whose category is `model`; a harness without one, or a model it rejects, fails the request. The configuration is fixed once set: the same body again returns 200 with `/v0/info`, a different one returns 409 `session_conflict`. If the harness can't start or open the session, 502 `harness_failed`, and the request can be retried.
+`model`, `mcp_servers` and `system_prompt` are optional.
 
-### `POST /v0/turns`
+- **The system prompt** goes to the harness as ACP `systemPrompt` in `append` mode, on `session/new` and on every `session/resume`. A harness that doesn't advertise `session.systemPrompt` fails the request.
+- **`builtin_tools: false`** (default `true`) turns off the harness's own tools, such as its shell and file editing, leaving only the MCP servers. For Claude Code it sets the SDK's `tools` to none through ACP `_meta.claudeCode.options`. A harness the runner can't do this for gets 400 `unsupported` (Codex, for now).
+- **`model_credential`** says how the organization pays for models: `anthropic_api_key`, `anthropic_oauth_token` (Claude Code) or `openai_api_key` (Codex); another value for the harness gets 400. The harness starts with only the matching variable (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `OPENAI_API_KEY`) set to `placeholder`, and with any other credential variable in the runner's environment removed. The egress gateway injects the real value (ADR 0012).
+- **The model** is set through the session config option whose category is `model`. A harness without one, or a model it rejects, fails the request.
 
-`turn_id` is 1–128 characters of `[A-Za-z0-9._:-]`, and `principal.id` is required. The response, 202 for a new turn and for a repeat, is the turn's current state:
+The configuration is fixed once set: the same body again returns 200 with `/v1/info`, a different one returns 409 `session_conflict`. If the harness can't start or open the session, 502 `harness_failed`, and the request can be retried. The response's `acp_session_id` is the `sessionId` the core puts in its messages.
 
-```json
-{"turn_id": "…", "state": "running", "started_seq": 12, "stop_reason": null, "error": null}
-```
+### `POST /v1/acp`
 
-`state` is `running`, `completed` or `failed`. A repeat isn't compared with the original body. 409 `busy` carries `active_turn_id`; 409 `session_not_configured` comes before `PUT /v0/session`. The prompt goes to the harness unchanged.
+The body is one JSON-RPC 2.0 message, forwarded to the harness unchanged after it's logged:
 
-### `POST /v0/turns/{turn_id}/cancel`
+- **A request** (`session/prompt`, `session/set_config_option`, `tool_call/cancel`, …). Its id is the core's to choose, except ids starting with `runner:`, which are the runner's (400). The runner remembers every id the core has used: a repeat returns 202 `{"duplicate": true}` and isn't sent again. Use the message's own key as the id, and `idempotencyKey` on prompts, so retries are safe.
+- **A notification** (`session/cancel`, …).
+- **An answer** to a request from the harness, by its id. 404 `request_not_found` if no such request is pending (also once the harness that asked has exited), 409 `already_answered` for a second answer.
 
-202 with the turn's state while it runs, 200 once it has finished, 404 for an unknown turn. Cancelling answers the turn's pending permission requests with `cancelled` and sends ACP `session/cancel`. The turn ends with `turn_completed`, usually with `stop_reason: "cancelled"`.
+The session's lifecycle is the runner's: `initialize`, `session/new`, `session/resume`, `session/close`, `session/delete`, `auth/login` and `auth/logout` get 403 `runner_owned`. 409 `session_not_configured` comes before `PUT /v1/session`, and 502 `harness_failed` if the harness can't be started. A message that arrives while the harness is starting waits for it.
 
-### `GET /v0/events`
+### `GET /v1/log`
 
-`after` is exclusive and defaults to 0, so `after=0` reads the whole log. `wait` defaults to 0, which returns what's there and ends. Otherwise the response streams new events until `wait` seconds pass, even if a turn ends sooner. `seq` starts at 1 and has no gaps.
+`after` is exclusive and defaults to 0, so `after=0` reads the whole log. `wait` defaults to 0, which returns what's there and ends. Otherwise the response streams new entries until `wait` seconds pass. `seq` starts at 1 and has no gaps.
 
-### `POST /v0/permissions/{request_id}`
+## The log
 
-Body `{"option_id": "…"}`, one of the request's ACP `options`. 200 `{"request_id", "outcome"}`. Repeating the same answer returns 200, a different one 409 `already_resolved`. An unknown or expired request is 404, and so is any request from before a restart, because the harness that asked is gone. An option that wasn't offered is 400.
-
-If the core doesn't answer within the timeout (5 minutes by default), the runner picks the request's `reject_once` option, else `reject_always`, else answers `cancelled`.
-
-## Events
-
-One JSON object per line, appended to a log on disk so that it survives a cold boot:
+One JSON object per line, appended to a file so that it survives a cold boot:
 
 ```json
-{"seq": 42, "turn_id": "…", "at": "2026-11-15T20:01:02.345Z", "type": "acp_update", "acp": { /* session/update params, verbatim */ }}
+{"seq": 42, "at": "2026-11-27T20:01:02.345Z", "type": "acp", "from": "agent", "message": {"jsonrpc": "2.0", "method": "session/update", "params": {/* … */}}}
 ```
 
-`turn_id` is present on events that belong to a turn and absent otherwise. Types:
-- `turn_started`: with `principal` and `prompt`
-- `acp_update`: an agent message chunk, tool call, plan and so on, verbatim from ACP, in `acp`. Updates outside a turn (an adapter's `available_commands_update` after `session/new`, say) have no `turn_id`. The history that `session/load` replays is not relayed: it is already in the log.
-- `permission_request`: the ACP request in `acp`, with a `request_id`
-- `permission_resolved`: `request_id`, the ACP `outcome`, and `by`: `core`, `timeout`, `cancel`, or `harness` (the harness withdrew it or exited)
-- `turn_completed`: with the ACP `stopReason` as `stop_reason`
-- `turn_failed`: with an `error`. A turn still running when the runner restarts fails on recovery.
-- `harness_restarted`: the harness was started again and the conversation reloaded with `session/load`, with `acp_session_id`, `harness` and `harness_info`
-- `wake`: with `wake_count`
+Types:
+- `acp`: one JSON-RPC message, verbatim, in `message`. `from` says who sent it:
+  - `client`: the core, through `POST /v1/acp`;
+  - `agent`: the harness: updates, its requests, and answers to the core's and the runner's requests;
+  - `runner`: the runner's own requests (`initialize`, `session/new`, `session/resume`, `session/set_config_option`), and answers it makes on someone's behalf (below).
+- `harness_started`: with `resumed`, `acp_session_id`, `harness` and `harness_info`. After a resume, the harness's `state_update` before it says what the session is doing.
+- `harness_exited`: with `code` and `signal`.
+- `wake`: with `wake_count`.
 
-The log is written before the event is visible, and fsynced on every event except `acp_update`. A torn last line from a crash is dropped on start.
+**The runner answers on someone's behalf when nobody else will:**
+- A request of the core's that the harness can't answer, because it exited or the runner restarted, gets an error answer with code -32603.
+- A request of the harness's that the core doesn't answer within the timeout (5 minutes by default) gets an error answer, which fails closed: an error to a permission request means the operation isn't approved.
+
+The log is written before the message is sent or made visible, and fsynced on every entry except streamed `session/update`s (output chunks, tool call progress). A torn last line from a crash is dropped on start.
 
 ## State on disk
 
-In the state dir: `events.ndjson`, the log, and `session.json`, the session configuration and the ACP session id. Everything else (turns, wake count, harness state) is rebuilt from these on start. The first `PUT /v0/session` uses ACP `session/new`; every later harness start uses `session/load` with the stored id.
-
-`GET /v0/info` returns `protocol_versions`, `runner_version`, `harness`, `harness_info` (the adapter's ACP `agentInfo`), `harness_state` (`stopped`, `starting`, `ready`, `failed`), `harness_error`, `session_state` (`unconfigured`, `configured`, `created`), `acp_session_id`, `active_turn_id`, `wake_count` and `last_seq`.
+In the state dir: `events.ndjson`, the log; `session.json`, the session configuration and the ACP session id; and `gitconfig`. Everything else is rebuilt from these on start. The first `PUT /v1/session` uses `session/new`; every later harness start uses `session/resume` with the stored id, without replay: the history is in the log already.
 
 **Permission requests are not where rules are enforced.** The gateways do that. The core answers these requests from policy in code, and it treats them as information about what the harness is about to do.
 
 ## Versioning
 
-Paths carry the major version (`/v0/...`). `GET /v0/info` lists the versions supported. The core refuses a runner whose supported range doesn't overlap its own. A breaking change gets a new prefix, and the runner serves both for at least one release.
+Paths carry the major version (`/v1/...`). `GET /v1/info` lists the versions supported and the ACP version spoken with the harness (2). The core refuses a runner whose supported range doesn't overlap its own.
 
 ## Open
 
 - **The `jti` replay cache lives in memory.** It survives suspend and resume in the memory snapshot, but a cold boot forgets it, so a captured token could be replayed for the rest of its lifetime. Persisting it is cheap. Rejecting tokens issued before boot isn't an option: the request that wakes the actor carries a token minted before the boot.
-- **The event log has no retention.** It grows without bound and is held in memory. It needs compaction and a way to say "seq n is gone" (410 for an `after` below the first kept seq).
-- **Idempotent turns don't compare bodies.** A reused `turn_id` with a different prompt is silently treated as a repeat. A hash of the body, and 409 on a mismatch, would catch core bugs.
-- **"A repeat returns the same result" became "returns the turn's current state".** A repeat after completion returns `completed`, not the original `running`. That seems more useful, but it isn't literally the same response.
+- **The log has no retention.** It grows without bound and is held in memory. It needs compaction and a way to say "seq n is gone" (410 for an `after` below the first kept seq).
+- **The ids the core has used are remembered forever,** for deduplication. They should expire with the log.
 - **`wake` on every `/healthz`.** Substrate probes once per wake, so this is right for Substrate. But the endpoint is unauthenticated, so anything the router admits can grow the log, and a probe attempt that times out after the runner answered counts twice.
-- **Harness authentication** is the adapter's own business. codex-acp asks for an ACP `authenticate` unless `DEFAULT_AUTH_REQUEST` is set in its environment. With placeholder credentials and the egress gateway, codex-acp's `gateway` auth method may be the right fit.
-
-- Whether the harness's own permission mode should be "allow everything" inside the sandbox, relying on the gateways, or should route requests to the core. Decide after measuring the round-trip cost.
+- **Harness authentication** is the adapter's own business. codex-acp asks for `auth/login` unless `DEFAULT_AUTH_REQUEST` is set in its environment.
 - Attachments (files a human sends in Slack) and large outputs: inline content blocks or object storage?

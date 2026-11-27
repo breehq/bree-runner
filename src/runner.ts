@@ -1,24 +1,36 @@
-import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import path from "node:path";
-import type {
-  ContentBlock,
-  McpServer,
-  RequestPermissionOutcome,
-  RequestPermissionRequest,
-  RequestPermissionResponse,
-  SessionConfigOption,
-  SessionNotification,
-  StopReason,
-  SystemPrompt,
-} from "@agentclientprotocol/sdk";
+import type { McpServer, SessionConfigOption } from "@agentclientprotocol/sdk/experimental/v2";
 import { HARNESSES, type Config, type HarnessName } from "./config.js";
 import type { EventLog } from "./eventlog.js";
 import { writeGitConfig, type GitIdentity } from "./gitconfig.js";
-import { Harness, type ClientInfo } from "./harness.js";
+import { Harness, RUNNER_ID_PREFIX, type ClientInfo } from "./harness.js";
+import {
+  errorResponse,
+  idKey,
+  INTERNAL_ERROR,
+  isMessage,
+  isNotification,
+  isRequest,
+  isResponse,
+  type Id,
+  type Message,
+} from "./jsonrpc.js";
 import { log } from "./log.js";
 
-export const PROTOCOL_VERSIONS = ["v0"] as const;
+export const PROTOCOL_VERSIONS = ["v1"] as const;
+export const ACP_PROTOCOL_VERSION = 2;
+
+/** Methods for the session's lifecycle, which the runner owns. */
+const RUNNER_OWNED = new Set([
+  "initialize",
+  "session/new",
+  "session/resume",
+  "session/close",
+  "session/delete",
+  "auth/login",
+  "auth/logout",
+]);
 
 export class HttpError extends Error {
   constructor(
@@ -60,7 +72,7 @@ const HARNESS_CREDENTIALS: Record<HarnessName, ModelCredential[]> = {
 
 /**
  * The harness's environment: the runner's, with only the session's credential
- * variable, as a placeholder, and git reading the config the runner writes each turn.
+ * variable, as a placeholder, and git reading the config the runner writes.
  */
 export function harnessEnv(base: NodeJS.ProcessEnv, credential: ModelCredential | null, gitConfig: string): NodeJS.ProcessEnv {
   const env = { ...base };
@@ -72,39 +84,34 @@ export function harnessEnv(base: NodeJS.ProcessEnv, credential: ModelCredential 
 
 type PersistedSession = SessionConfig & { acp_session_id: string | null };
 
-type TurnState = "running" | "completed" | "failed";
-
-type Turn = {
-  turn_id: string;
-  state: TurnState;
-  started_seq: number;
-  stop_reason?: StopReason;
-  error?: string;
-  cancelRequested?: boolean;
-};
-
-type Outcome = RequestPermissionOutcome;
-
-type PendingPermission = {
-  turn_id: string | undefined;
-  params: RequestPermissionRequest;
-  finish(outcome: Outcome, by: "core" | "timeout" | "cancel" | "harness"): void;
-};
-
 type HarnessState = "stopped" | "starting" | "ready" | "failed";
 
+type InitializeResult = {
+  protocolVersion: number;
+  info?: { name: string; version: string } | null;
+  capabilities?: { session?: { systemPrompt?: unknown } | null } & Record<string, unknown>;
+};
+
+type SessionResult = { sessionId?: string; configOptions?: SessionConfigOption[] };
+
+/**
+ * Bridges the core and the harness (ADR 0020): forwards the core's JSON-RPC
+ * messages, logs everything on the wire, and owns the ACP session's lifecycle.
+ */
 export class Runner {
   private session: PersistedSession | null = null;
   private harness: Harness | null = null;
   private harnessStarting: Promise<Harness> | null = null;
   private harnessState: HarnessState = "stopped";
   private harnessError: string | undefined;
-  private loading = false;
+  private init: InitializeResult | null = null;
   private wakeCount = 0;
-  private activeTurnId: string | null = null;
-  private readonly turns = new Map<string, Turn>();
-  private readonly pending = new Map<string, PendingPermission>();
-  private readonly resolved = new Map<string, Outcome>();
+  /** The core's requests: every id it has sent, and those still unanswered. */
+  private readonly clientSeen = new Set<string>();
+  private readonly clientPending = new Map<string, Id>();
+  /** The harness's requests awaiting the core's answer, with their deadlines. */
+  private readonly agentPending = new Map<string, NodeJS.Timeout>();
+  private readonly agentAnswered = new Set<string>();
   private readonly sessionFile: string;
   private readonly gitConfig: string;
 
@@ -117,25 +124,20 @@ export class Runner {
     this.gitConfig = path.join(config.stateDir, "gitconfig");
   }
 
-  /** Rebuilds state from disk after a (cold) start. */
+  /** Rebuilds state from disk after a (cold) start. The core's unanswered requests died with the harness. */
   recover(): void {
     for (const event of this.events.all()) {
-      const turnId = event.turn_id;
       if (event.type === "wake") this.wakeCount = event.wake_count as number;
-      if (!turnId) continue;
-      if (event.type === "turn_started") {
-        this.turns.set(turnId, { turn_id: turnId, state: "running", started_seq: event.seq });
-      } else if (event.type === "turn_completed") {
-        const turn = this.turns.get(turnId);
-        if (turn) Object.assign(turn, { state: "completed", stop_reason: event.stop_reason });
-      } else if (event.type === "turn_failed") {
-        const turn = this.turns.get(turnId);
-        if (turn) Object.assign(turn, { state: "failed", error: event.error });
+      if (event.type !== "acp") continue;
+      const m = event.message as Message;
+      if (event.from === "client" && isRequest(m)) {
+        this.clientSeen.add(idKey(m.id));
+        this.clientPending.set(idKey(m.id), m.id);
+      } else if (isResponse(m)) {
+        this.clientPending.delete(idKey(m.id));
       }
     }
-    for (const turn of this.turns.values()) {
-      if (turn.state === "running") this.failTurn(turn, "the runner restarted during the turn");
-    }
+    this.failClientPending("the runner restarted before the harness answered");
     try {
       this.session = JSON.parse(readFileSync(this.sessionFile, "utf8")) as PersistedSession;
     } catch (err) {
@@ -155,14 +157,15 @@ export class Runner {
   info(): Record<string, unknown> {
     return {
       protocol_versions: PROTOCOL_VERSIONS,
+      acp_protocol_version: ACP_PROTOCOL_VERSION,
       runner_version: this.clientInfo.version,
       harness: this.session?.harness ?? null,
-      harness_info: this.harness?.agentInfo ?? null,
+      harness_info: this.init?.info ?? null,
+      harness_capabilities: this.init?.capabilities ?? null,
       harness_state: this.harnessState,
       harness_error: this.harnessError ?? null,
       session_state: this.session ? (this.session.acp_session_id ? "created" : "configured") : "unconfigured",
       acp_session_id: this.session?.acp_session_id ?? null,
-      active_turn_id: this.activeTurnId,
       wake_count: this.wakeCount,
       last_seq: this.events.lastSeq,
     };
@@ -180,97 +183,72 @@ export class Runner {
       this.session = { ...wanted, acp_session_id: null };
       this.persistSession();
     }
-    try {
-      await this.ensureHarness();
-    } catch (err) {
-      throw new HttpError(502, "harness_failed", (err as Error).message);
-    }
+    await this.readyHarness();
     return this.info();
   }
 
-  startTurn(body: unknown): { status: number; body: Record<string, unknown> } {
-    const req = parseTurn(body);
-    const existing = this.turns.get(req.turn_id);
-    if (existing) return { status: 202, body: turnView(existing) };
-    if (!this.session) throw new HttpError(409, "session_not_configured", "PUT /v0/session first");
-    if (this.activeTurnId) {
-      throw new HttpError(409, "busy", "another turn is running", { active_turn_id: this.activeTurnId });
-    }
-    const started = this.events.append("turn_started", {
-      turn_id: req.turn_id,
-      principal: req.principal,
-      prompt: req.prompt,
-    });
-    writeGitConfig(this.gitConfig, req.git);
-    const turn: Turn = { turn_id: req.turn_id, state: "running", started_seq: started.seq };
-    this.turns.set(turn.turn_id, turn);
-    this.activeTurnId = turn.turn_id;
-    void this.runTurn(turn, req.prompt);
-    return { status: 202, body: turnView(turn) };
+  setGit(body: unknown): Record<string, unknown> {
+    const identity = parseGitIdentity(body);
+    writeGitConfig(this.gitConfig, identity);
+    return { git: identity };
   }
 
-  async cancelTurn(turnId: string): Promise<{ status: number; body: Record<string, unknown> }> {
-    const turn = this.turns.get(turnId);
-    if (!turn) throw new HttpError(404, "turn_not_found", `no turn ${turnId}`);
-    if (turn.state !== "running") return { status: 200, body: turnView(turn) };
-    turn.cancelRequested = true;
-    for (const [, pending] of this.pending) {
-      if (pending.turn_id === turnId) pending.finish({ outcome: "cancelled" }, "cancel");
-    }
-    if (this.harness?.alive && this.session?.acp_session_id) {
-      await this.harness.cancel(this.session.acp_session_id);
-    }
-    return { status: 202, body: turnView(turn) };
-  }
+  /** Forwards one of the core's JSON-RPC messages to the harness. Answers arrive in the log. */
+  async send(body: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (!isMessage(body)) throw new HttpError(400, "bad_request", "expected one JSON-RPC 2.0 message");
+    if (!this.session) throw new HttpError(409, "session_not_configured", "PUT /v1/session first");
 
-  answerPermission(requestId: string, body: unknown): Record<string, unknown> {
-    const optionId = (body as { option_id?: unknown } | null)?.option_id;
-    if (typeof optionId !== "string" || !optionId) throw new HttpError(400, "bad_request", "option_id is required");
-    const done = this.resolved.get(requestId);
-    if (done) {
-      if (done.outcome === "selected" && done.optionId === optionId) return { request_id: requestId, outcome: done };
-      throw new HttpError(409, "already_resolved", "the permission request was already resolved", {
-        outcome: done,
-      });
+    if (isRequest(body)) {
+      if (typeof body.id === "string" && body.id.startsWith(RUNNER_ID_PREFIX)) {
+        throw new HttpError(400, "bad_request", `request ids starting with ${RUNNER_ID_PREFIX} are the runner's`);
+      }
+      if (RUNNER_OWNED.has(body.method)) {
+        throw new HttpError(403, "runner_owned", `${body.method} is the runner's: it owns the session's lifecycle`);
+      }
+      const key = idKey(body.id);
+      if (this.clientSeen.has(key)) return { status: 202, body: { duplicate: true } };
+      const harness = await this.readyHarness();
+      this.clientSeen.add(key);
+      this.clientPending.set(key, body.id);
+      const event = this.events.append("acp", { from: "client", message: body });
+      harness.send(body);
+      return { status: 202, body: { seq: event.seq } };
     }
-    const pending = this.pending.get(requestId);
-    if (!pending) throw new HttpError(404, "permission_not_found", `no pending permission request ${requestId}`);
-    if (!pending.params.options.some((o) => o.optionId === optionId)) {
-      throw new HttpError(400, "unknown_option", `option ${optionId} was not offered`);
+
+    if (isResponse(body)) {
+      const key = idKey(body.id);
+      if (!this.agentPending.has(key)) {
+        if (this.agentAnswered.has(key)) throw new HttpError(409, "already_answered", "the request was already answered");
+        throw new HttpError(404, "request_not_found", "no pending request from the harness with that id");
+      }
+      const harness = this.harness;
+      if (!harness?.alive) throw new HttpError(404, "request_not_found", "the harness that asked is gone");
+      this.answered(key);
+      const event = this.events.append("acp", { from: "client", message: body });
+      harness.send(body);
+      return { status: 202, body: { seq: event.seq } };
     }
-    const outcome: Outcome = { outcome: "selected", optionId };
-    pending.finish(outcome, "core");
-    return { request_id: requestId, outcome };
+
+    if (isNotification(body)) {
+      const harness = await this.readyHarness();
+      const event = this.events.append("acp", { from: "client", message: body });
+      harness.send(body);
+      return { status: 202, body: { seq: event.seq } };
+    }
+
+    throw new HttpError(400, "bad_request", "expected a JSON-RPC request, notification or response");
   }
 
   shutdown(): void {
     this.harness?.kill();
   }
 
-  private async runTurn(turn: Turn, prompt: ContentBlock[]): Promise<void> {
+  private async readyHarness(): Promise<Harness> {
     try {
-      const harness = await this.ensureHarness();
-      if (turn.cancelRequested) {
-        this.completeTurn(turn, "cancelled");
-        return;
-      }
-      const res = await harness.prompt({ sessionId: this.session!.acp_session_id!, prompt });
-      this.completeTurn(turn, res.stopReason);
+      return await this.ensureHarness();
     } catch (err) {
-      this.failTurn(turn, (err as Error).message);
+      throw new HttpError(502, "harness_failed", (err as Error).message);
     }
-  }
-
-  private completeTurn(turn: Turn, stopReason: StopReason): void {
-    Object.assign(turn, { state: "completed", stop_reason: stopReason });
-    this.events.append("turn_completed", { turn_id: turn.turn_id, stop_reason: stopReason });
-    if (this.activeTurnId === turn.turn_id) this.activeTurnId = null;
-  }
-
-  private failTurn(turn: Turn, error: string): void {
-    Object.assign(turn, { state: "failed", error });
-    this.events.append("turn_failed", { turn_id: turn.turn_id, error });
-    if (this.activeTurnId === turn.turn_id) this.activeTurnId = null;
   }
 
   private ensureHarness(): Promise<Harness> {
@@ -286,45 +264,42 @@ export class Runner {
     if (!session) throw new Error("the session is not configured");
     this.harnessState = "starting";
     this.harnessError = undefined;
-    const loading = session.acp_session_id !== null;
+    const resuming = session.acp_session_id !== null;
     let self: Harness | undefined;
+    const logSent = (message: Message) => this.events.append("acp", { from: "runner", message });
     try {
       mkdirSync(session.cwd, { recursive: true });
-      if (!this.activeTurnId) writeGitConfig(this.gitConfig, null);
+      if (!existsSync(this.gitConfig)) writeGitConfig(this.gitConfig, null);
       const env = harnessEnv(process.env, session.model_credential ?? null, this.gitConfig);
-      self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, env, this.clientInfo, {
-        onUpdate: (params) => this.onUpdate(params),
-        onPermission: (params, signal) => this.onPermission(params, signal),
+      self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, env, {
+        onMessage: (m) => this.fromHarness(self, m),
         onExit: (code, signal) => this.onHarnessExit(self, code, signal),
       });
-      let options: SessionConfigOption[] | null | undefined;
-      if (loading) {
-        if (!self.canLoadSession) throw new Error("the harness does not support session/load");
-        this.loading = true;
-        try {
-          const res = await self.loadSession({
-            sessionId: session.acp_session_id!,
-            cwd: session.cwd,
-            mcpServers: session.mcp_servers,
-            ...systemPromptParam(self, session),
-            ...harnessMeta(session),
-          });
-          options = res.configOptions;
-        } finally {
-          this.loading = false;
-        }
+      const init = await self.request<InitializeResult>(
+        "initialize",
+        { protocolVersion: ACP_PROTOCOL_VERSION, info: this.clientInfo, capabilities: {} },
+        logSent,
+      );
+      if (init.protocolVersion !== ACP_PROTOCOL_VERSION) {
+        throw new Error(`the harness speaks ACP v${init.protocolVersion}, not v${ACP_PROTOCOL_VERSION}`);
+      }
+      this.init = init;
+      const params = {
+        cwd: session.cwd,
+        mcpServers: session.mcp_servers,
+        ...systemPromptParam(init, session),
+        ...harnessMeta(session),
+      };
+      let res: SessionResult;
+      if (resuming) {
+        res = await self.request<SessionResult>("session/resume", { sessionId: session.acp_session_id, ...params }, logSent);
       } else {
-        const res = await self.newSession({
-          cwd: session.cwd,
-          mcpServers: session.mcp_servers,
-          ...systemPromptParam(self, session),
-          ...harnessMeta(session),
-        });
+        res = await self.request<SessionResult>("session/new", params, logSent);
+        if (!res.sessionId) throw new Error("session/new returned no sessionId");
         session.acp_session_id = res.sessionId;
         this.persistSession();
-        options = res.configOptions;
       }
-      if (session.model) await applyModel(self, session.acp_session_id!, session.model, options);
+      if (session.model) await applyModel(self, session.acp_session_id!, session.model, res.configOptions, logSent);
     } catch (err) {
       self?.kill();
       this.harnessState = "failed";
@@ -333,48 +308,62 @@ export class Runner {
     }
     this.harness = self;
     this.harnessState = "ready";
-    if (loading) {
-      this.events.append("harness_restarted", {
-        acp_session_id: session.acp_session_id,
-        harness: session.harness,
-        harness_info: self.agentInfo ?? null,
-      });
-    }
-    log("info", "harness ready", { pid: self.pid, loaded: loading });
+    this.events.append("harness_started", {
+      resumed: resuming,
+      acp_session_id: session.acp_session_id,
+      harness: session.harness,
+      harness_info: this.init?.info ?? null,
+    });
+    log("info", "harness ready", { pid: self.pid, resumed: resuming });
     return self;
+  }
+
+  private fromHarness(self: Harness | undefined, message: Message): void {
+    if (isRequest(message)) {
+      const key = idKey(message.id);
+      this.agentAnswered.delete(key);
+      this.agentPending.set(
+        key,
+        setTimeout(() => {
+          if (!this.agentPending.has(key)) return;
+          this.answered(key);
+          const answer = errorResponse(message.id, INTERNAL_ERROR, "Bree didn't answer in time");
+          this.events.append("acp", { from: "runner", message: answer });
+          if (self?.alive) self.send(answer);
+        }, this.config.requestTimeoutMs),
+      );
+      this.events.append("acp", { from: "agent", message });
+      return;
+    }
+    if (isResponse(message)) this.clientPending.delete(idKey(message.id));
+    this.events.append("acp", { from: "agent", message }, { sync: !isStreamedUpdate(message) });
+  }
+
+  private answered(key: string): void {
+    clearTimeout(this.agentPending.get(key));
+    this.agentPending.delete(key);
+    this.agentAnswered.add(key);
+  }
+
+  private failClientPending(reason: string): void {
+    for (const [, id] of this.clientPending) {
+      this.events.append("acp", { from: "runner", message: errorResponse(id, INTERNAL_ERROR, reason) });
+    }
+    this.clientPending.clear();
   }
 
   private onHarnessExit(self: Harness | undefined, code: number | null, signal: NodeJS.Signals | null): void {
     log("warn", "harness exited", { code, signal });
-    for (const [, pending] of this.pending) pending.finish({ outcome: "cancelled" }, "harness");
+    if (self && this.harness !== self && this.harnessState !== "starting") return;
+    for (const [, timer] of this.agentPending) clearTimeout(timer);
+    this.agentPending.clear();
+    this.agentAnswered.clear();
+    this.failClientPending("the harness exited before answering");
+    this.events.append("harness_exited", { code, signal });
     if (self && this.harness === self) {
       this.harness = null;
       this.harnessState = "stopped";
     }
-  }
-
-  private onUpdate(params: SessionNotification): void {
-    // session/load replays history we already logged.
-    if (this.loading || params.sessionId !== this.session?.acp_session_id) return;
-    this.events.append("acp_update", { turn_id: this.activeTurnId ?? undefined, acp: params }, { sync: false });
-  }
-
-  private onPermission(params: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
-    const requestId = randomUUID();
-    const turnId = this.activeTurnId ?? undefined;
-    this.events.append("permission_request", { turn_id: turnId, request_id: requestId, acp: params });
-    return new Promise((resolve) => {
-      const finish = (outcome: Outcome, by: string) => {
-        if (!this.pending.delete(requestId)) return;
-        clearTimeout(timer);
-        this.resolved.set(requestId, outcome);
-        this.events.append("permission_resolved", { turn_id: turnId, request_id: requestId, outcome, by });
-        resolve({ outcome });
-      };
-      const timer = setTimeout(() => finish(rejectOutcome(params), "timeout"), this.config.permissionTimeoutMs);
-      signal.addEventListener("abort", () => finish({ outcome: "cancelled" }, "harness"), { once: true });
-      this.pending.set(requestId, { turn_id: turnId, params, finish });
-    });
   }
 
   private persistSession(): void {
@@ -388,10 +377,11 @@ export class Runner {
   }
 }
 
-function rejectOutcome(params: RequestPermissionRequest): Outcome {
-  const option =
-    params.options.find((o) => o.kind === "reject_once") ?? params.options.find((o) => o.kind === "reject_always");
-  return option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" };
+/** Streamed output is fsynced with the next event that matters; state changes and requests at once. */
+function isStreamedUpdate(m: Message): boolean {
+  if (m.method !== "session/update") return false;
+  const update = (m.params as { update?: { sessionUpdate?: string } } | undefined)?.update;
+  return update?.sessionUpdate !== "state_update";
 }
 
 async function applyModel(
@@ -399,11 +389,12 @@ async function applyModel(
   sessionId: string,
   model: string,
   options: SessionConfigOption[] | null | undefined,
+  logSent: (m: Message) => void,
 ): Promise<void> {
-  const option = options?.find((o) => o.type === "select" && (o.category === "model" || o.id === "model"));
+  const option = options?.find((o) => o.type === "select" && (o.category === "model" || o.configId === "model"));
   if (!option) throw new Error("the harness exposes no model config option");
   if (option.type === "select" && option.currentValue === model) return;
-  await harness.setConfigOption(sessionId, option.id, model);
+  await harness.request("session/set_config_option", { sessionId, configId: option.configId, type: "id", value: model }, logSent);
 }
 
 function configOf(s: SessionConfig): SessionConfig {
@@ -420,16 +411,6 @@ function configOf(s: SessionConfig): SessionConfig {
 
 function sameConfig(a: SessionConfig, b: SessionConfig): boolean {
   return JSON.stringify(configOf(a)) === JSON.stringify(configOf(b));
-}
-
-function turnView(turn: Turn): Record<string, unknown> {
-  return {
-    turn_id: turn.turn_id,
-    state: turn.state,
-    started_seq: turn.started_seq,
-    stop_reason: turn.stop_reason ?? null,
-    error: turn.error ?? null,
-  };
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
@@ -487,25 +468,12 @@ function harnessMeta(session: SessionConfig): { _meta?: Record<string, unknown> 
 }
 
 /** ACP's `systemPrompt` in append mode. A harness that doesn't advertise it fails the session. */
-function systemPromptParam(harness: Harness, session: SessionConfig): { systemPrompt?: SystemPrompt } {
+function systemPromptParam(init: InitializeResult, session: SessionConfig): { systemPrompt?: unknown } {
   if (!session.system_prompt) return {};
-  if (!harness.supportsSystemPrompt) throw new Error("the harness does not support an appended system prompt");
+  if (init.capabilities?.session?.systemPrompt == null) {
+    throw new Error("the harness does not support an appended system prompt");
+  }
   return { systemPrompt: { mode: "append", content: [{ type: "text", text: session.system_prompt }] } };
-}
-
-function parseTurn(body: unknown): { turn_id: string; principal: unknown; prompt: ContentBlock[]; git: GitIdentity | null } {
-  if (!isObject(body)) throw new HttpError(400, "bad_request", "expected a JSON object");
-  const { turn_id, principal, prompt } = body;
-  if (typeof turn_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(turn_id)) {
-    throw new HttpError(400, "bad_request", "turn_id must be 1-128 characters of [A-Za-z0-9._:-]");
-  }
-  if (!isObject(principal) || typeof principal.id !== "string") {
-    throw new HttpError(400, "bad_request", "principal.id is required");
-  }
-  if (!Array.isArray(prompt) || prompt.length === 0 || !prompt.every(isObject)) {
-    throw new HttpError(400, "bad_request", "prompt must be a non-empty array of ACP content blocks");
-  }
-  return { turn_id, principal, prompt: prompt as ContentBlock[], git: parseGitIdentity(body.git) };
 }
 
 function parseGitIdentity(value: unknown): GitIdentity | null {

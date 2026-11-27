@@ -105,7 +105,7 @@ export function client(r: RunningRunner, k: Keys): Client {
       return { status: res.status, body: text ? JSON.parse(text) : null };
     },
     async events(after, wait = 0) {
-      const res = await fetch(`${r.base}/v0/events?after=${after}&wait=${wait}`, {
+      const res = await fetch(`${r.base}/v1/log?after=${after}&wait=${wait}`, {
         headers: { authorization: `Bearer ${await token(k)}` },
       });
       if (res.status !== 200) throw new Error(`events: ${res.status} ${await res.text()}`);
@@ -130,9 +130,29 @@ export function client(r: RunningRunner, k: Keys): Client {
 }
 
 export const text = (s: string) => [{ type: "text", text: s }];
-export const principal = { id: "u-1", display_name: "Ada" };
+
+const updateOf = (e: any) => (e.type === "acp" && e.message.method === "session/update" ? e.message.params.update : null);
+
 export const agentText = (events: any[]) =>
   events
-    .filter((e) => e.type === "acp_update" && e.acp.update.sessionUpdate === "agent_message_chunk")
-    .map((e) => e.acp.update.content.text)
+    .map(updateOf)
+    .filter((u) => u?.sessionUpdate === "agent_message_chunk")
+    .map((u) => u.content.text)
     .join("");
+
+export const isIdle = (e: any) => updateOf(e)?.sessionUpdate === "state_update" && updateOf(e).state === "idle";
+/** The end of a run: `idle` with a stop reason, unlike the snapshot a resume sends. */
+export const isRunEnd = (e: any) => isIdle(e) && updateOf(e).stopReason != null;
+export const isAgentRequest = (method: string) => (e: any) => e.type === "acp" && e.from === "agent" && e.message.method === method && "id" in e.message;
+export const isAnswer = (id: unknown) => (e: any) => e.type === "acp" && e.message.id === id && !("method" in e.message);
+
+/** Sends `session/prompt` as the core does: keyed by its request id. */
+export async function prompt(c: Client, id: string, body: string): Promise<{ status: number; body: any }> {
+  const sessionId = (await c.req("GET", "/v1/info")).body.acp_session_id;
+  return c.req("POST", "/v1/acp", {
+    jsonrpc: "2.0",
+    id,
+    method: "session/prompt",
+    params: { sessionId, prompt: text(body), idempotencyKey: id },
+  });
+}

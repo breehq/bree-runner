@@ -14,7 +14,7 @@ export type Config = {
   jwtIssuer: string | undefined;
   maxTokenLifetimeSec: number;
   clockToleranceSec: number;
-  permissionTimeoutMs: number;
+  requestTimeoutMs: number;
   maxWaitSec: number;
   maxBodyBytes: number;
   harnessCommands: Record<HarnessName, string[]>;
@@ -74,7 +74,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     jwtIssuer: env.BREE_JWT_ISSUER || undefined,
     maxTokenLifetimeSec: int(env, "BREE_JWT_MAX_LIFETIME_SEC", 300),
     clockToleranceSec: int(env, "BREE_JWT_CLOCK_TOLERANCE_SEC", 5),
-    permissionTimeoutMs: int(env, "BREE_PERMISSION_TIMEOUT_MS", 300_000),
+    requestTimeoutMs: int(env, "BREE_REQUEST_TIMEOUT_MS", 300_000),
     maxWaitSec: int(env, "BREE_EVENTS_MAX_WAIT_SEC", 60),
     maxBodyBytes: int(env, "BREE_MAX_BODY_BYTES", 10 * 1024 * 1024),
     harnessCommands: {

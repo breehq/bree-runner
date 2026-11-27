@@ -1,21 +1,12 @@
 import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import path from "node:path";
 
-export type EventType =
-  | "turn_started"
-  | "acp_update"
-  | "permission_request"
-  | "permission_resolved"
-  | "turn_completed"
-  | "turn_failed"
-  | "harness_restarted"
-  | "wake";
+export type EventType = "acp" | "harness_started" | "harness_exited" | "wake";
 
 export type RunnerEvent = {
   seq: number;
   at: string;
   type: EventType;
-  turn_id?: string;
   [key: string]: unknown;
 };
 
