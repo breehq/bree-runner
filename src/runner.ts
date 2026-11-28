@@ -17,6 +17,9 @@ import {
   type Message,
 } from "./jsonrpc.js";
 import { log } from "./log.js";
+import { isSessionPath, sessionPaths } from "./sessions.js";
+import { extract, pack, type Extracted } from "./tar.js";
+import type { Readable } from "node:stream";
 
 export const PROTOCOL_VERSIONS = ["v1"] as const;
 export const ACP_PROTOCOL_VERSION = 2;
@@ -173,6 +176,10 @@ export class Runner {
 
   async configureSession(body: unknown): Promise<Record<string, unknown>> {
     const wanted = parseSessionConfig(body);
+    const resume = isObject(body) ? body.acp_session_id : undefined;
+    if (resume !== undefined && resume !== null && (typeof resume !== "string" || resume === "")) {
+      throw new HttpError(400, "bad_request", "acp_session_id must be a session id");
+    }
     if (this.session) {
       if (!sameConfig(this.session, wanted)) {
         throw new HttpError(409, "session_conflict", "the session is already configured differently", {
@@ -180,11 +187,29 @@ export class Runner {
         });
       }
     } else {
-      this.session = { ...wanted, acp_session_id: null };
+      this.session = { ...wanted, acp_session_id: (resume as string | undefined) ?? null };
       this.persistSession();
     }
     await this.readyHarness();
     return this.info();
+  }
+
+  /** The harness's session files, to resume the session in another sandbox (ADR 0022). */
+  exportSession(): Readable {
+    const s = this.session;
+    if (!s?.acp_session_id) throw new HttpError(409, "session_not_configured", "there's no session to export");
+    return pack(this.config.home, sessionPaths(s.harness, s.cwd, this.config.home, process.env));
+  }
+
+  /** Writes another sandbox's session files, before the session is configured to resume it. */
+  async importSession(stream: Readable, harness: string | null, cwd: string | null): Promise<Extracted> {
+    if (this.session) throw new HttpError(409, "session_conflict", "the session is already configured; import before PUT /v1/session");
+    if (!harness || !HARNESSES.includes(harness as HarnessName)) {
+      throw new HttpError(400, "bad_request", `harness must be one of ${HARNESSES.join(", ")}`);
+    }
+    if (!cwd || !path.isAbsolute(cwd)) throw new HttpError(400, "bad_request", "cwd must be an absolute path");
+    const allowed = (rel: string) => isSessionPath(harness as HarnessName, cwd, this.config.home, process.env, rel);
+    return extract(stream, this.config.home, allowed, this.config.maxArchiveBytes);
   }
 
   setGit(body: unknown): Record<string, unknown> {

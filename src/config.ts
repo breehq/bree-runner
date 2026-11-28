@@ -18,6 +18,11 @@ export type Config = {
   maxWaitSec: number;
   maxBodyBytes: number;
   harnessCommands: Record<HarnessName, string[]>;
+  /** The workspace, which file archives are relative to. */
+  workspace: string;
+  /** The harnesses' home, which session archives are relative to. */
+  home: string;
+  maxArchiveBytes: number;
 };
 
 export class ConfigError extends Error {}
@@ -77,6 +82,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     requestTimeoutMs: int(env, "BREE_REQUEST_TIMEOUT_MS", 300_000),
     maxWaitSec: int(env, "BREE_EVENTS_MAX_WAIT_SEC", 60),
     maxBodyBytes: int(env, "BREE_MAX_BODY_BYTES", 10 * 1024 * 1024),
+    workspace: path.resolve(env.BREE_WORKSPACE_DIR || "/workspace"),
+    home: path.resolve(env.HOME || "/root"),
+    maxArchiveBytes: int(env, "BREE_MAX_ARCHIVE_BYTES", 2 * 1024 * 1024 * 1024),
     harnessCommands: {
       "claude-code": parseCommand(env.BREE_HARNESS_CMD_CLAUDE_CODE || "claude-agent-acp"),
       codex: parseCommand(env.BREE_HARNESS_CMD_CODEX || "codex-acp"),

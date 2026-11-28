@@ -25,4 +25,4 @@ Never receives credentials. TypeScript on Node 22: the ACP adapters are Node pro
 
 ## Status
 
-Protocol v1, a generic ACP v2 bridge, works end to end against a fake v2 agent and in the dev cluster. Not yet: the harness's MCP connection to the tool gateway beyond passing `mcp_servers` through, egress CA trust, WebSocket.
+Protocol v1, a generic ACP v2 bridge with session and workspace archives for moves (ADR 0022), works end to end against a fake v2 agent and in the dev cluster. Not yet: the harness's MCP connection to the tool gateway beyond passing `mcp_servers` through, egress CA trust, WebSocket.

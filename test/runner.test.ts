@@ -331,3 +331,164 @@ describe("restarts", () => {
     assert.match(agentText(done.all), /resumes=1/);
   });
 });
+
+async function raw(r: RunningRunner, method: string, p: string, body?: Buffer | string, type = "application/json") {
+  const res = await fetch(r.base + p, {
+    method,
+    headers: { authorization: `Bearer ${await token(k)}`, ...(body === undefined ? {} : { "content-type": type }) },
+    body,
+  });
+  return { status: res.status, body: Buffer.from(await res.arrayBuffer()), headers: res.headers };
+}
+
+describe("moving between sandboxes", () => {
+  test("a session exported from one sandbox resumes in another", async () => {
+    const root = tempDir("move");
+    const cwd = path.join(root, "work");
+    const sandbox = (name: string) => {
+      const home = path.join(root, name, "home");
+      return setup(
+        { HOME: home, BREE_WORKSPACE_DIR: cwd, FAKE_AGENT_STATE_DIR: path.join(home, ".claude", "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-")) },
+        path.join(root, name, "state"),
+      );
+    };
+    const a = await sandbox("a");
+    const s = await a.c.req("PUT", "/v1/session", { harness: "claude-code", cwd });
+    await prompt(a.c, "p1", "remember this");
+    await a.c.waitFor(isRunEnd, s.body.last_seq);
+
+    const exported = await raw(a.r, "GET", "/v1/session/archive");
+    assert.equal(exported.status, 200);
+
+    const b = await sandbox("b");
+    const q = `?harness=claude-code&cwd=${encodeURIComponent(cwd)}`;
+    const imported = await raw(b.r, "PUT", "/v1/session/archive" + q, exported.body, "application/gzip");
+    assert.equal(imported.status, 200, imported.body.toString());
+    assert.ok(JSON.parse(imported.body.toString()).files >= 1);
+
+    const resumed = await b.c.req("PUT", "/v1/session", { harness: "claude-code", cwd, acp_session_id: s.body.acp_session_id });
+    assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+    assert.equal(resumed.body.acp_session_id, s.body.acp_session_id);
+    const started = await b.c.waitFor((e) => e.type === "harness_started");
+    assert.equal(started.event.resumed, true);
+    await prompt(b.c, "p2", "what did I say?");
+    const { all } = await b.c.waitFor(isRunEnd, started.event.seq);
+    assert.match(agentText(all), /history=1 resumes=1/);
+
+    assert.equal((await raw(b.r, "PUT", "/v1/session/archive" + q, exported.body, "application/gzip")).status, 409, "only before the session is configured");
+  });
+
+  test("an import writes only the harness's session files", async () => {
+    const root = tempDir("move");
+    const a = await setup({ HOME: path.join(root, "a"), BREE_WORKSPACE_DIR: path.join(root, "a") }, path.join(root, "sa"));
+    const b = await setup({ HOME: path.join(root, "b") }, path.join(root, "sb"));
+    spawnSync("sh", ["-c", `mkdir -p "${root}/a/.ssh" && echo key > "${root}/a/.ssh/authorized_keys"`]);
+    const archive = await raw(a.r, "POST", "/v1/files/archive", JSON.stringify({ paths: [".ssh"] }));
+    const res = await raw(b.r, "PUT", "/v1/session/archive?harness=claude-code&cwd=/workspace", archive.body, "application/gzip");
+    assert.equal(res.status, 400);
+    assert.match(res.body.toString(), /may not be written/);
+  });
+
+  test("only the repository's own work moves; the new sandbox fetches the rest from origin", async () => {
+    const root = tempDir("delta");
+    const origin = path.join(root, "origin.git");
+    const from = path.join(root, "from");
+    const to = path.join(root, "to");
+    const sh = (cwd: string, script: string) => {
+      const r = spawnSync("sh", ["-ec", script], { cwd, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    sh(root, `git init -q --bare -b main origin.git && git init -q -b main seed && mkdir -p to/warm && echo built > to/warm/out && echo stale > to/a.txt
+      cd seed && git config user.email t@t && git config user.name t
+      for i in 1 2 3; do echo $i > a.txt && git add a.txt && git commit -qm "pushed $i"; done
+      echo big > big.bin && git add big.bin && git commit -qm "pushed big" && git push -q ../origin.git main`);
+    sh(root, `git init -q -b main from && cd from && git remote add origin ../origin.git && git fetch -q --depth=50 origin main
+      git checkout -q -f -B main origin/main && git branch -q --set-upstream-to=origin/main
+      git config user.email t@t && git config user.name t
+      echo local > l.txt && git add l.txt && git commit -qm "unpushed"
+      git checkout -q -b side && echo side > side.txt && git add side.txt && git commit -qm "side" && git checkout -q main
+      echo staged > s.txt && git add s.txt && echo changed > a.txt && git rm -q big.bin && echo scratch > notes.md`);
+    const before = sh(from, "git status --porcelain=v1 -b");
+
+    const a = await setup({ BREE_WORKSPACE_DIR: from }, path.join(root, "sa"));
+    const b = await setup({ BREE_WORKSPACE_DIR: to }, path.join(root, "sb"));
+    const archive = await raw(a.r, "POST", "/v1/files/archive", JSON.stringify({ repository: "local", paths: ["notes.md"] }));
+    assert.equal(archive.status, 200);
+    assert.equal(archive.headers.get("bree-repository"), "local");
+    const listed = sh(root, `printf '%s' '${archive.body.toString("base64")}' | base64 -d | tar -tzf -`);
+    assert.doesNotMatch(listed, /objects|a\.txt|big\.bin/);
+    assert.equal(sh(from, "test -e .git/bree-move || echo gone"), "gone\n");
+
+    const put = await raw(b.r, "PUT", "/v1/files", archive.body, "application/gzip");
+    assert.equal(put.status, 200, put.body.toString());
+    assert.ok(JSON.parse(put.body.toString()).repository.wants >= 1);
+
+    assert.equal(sh(to, "git status --porcelain=v1 -b"), before + "?? warm/\n");
+    assert.equal(sh(to, "git log --format=%s main"), "unpushed\npushed big\npushed 3\npushed 2\npushed 1\n");
+    assert.equal(sh(to, "git log -1 --format=%s side"), "side\n");
+    assert.equal(sh(to, "cat a.txt s.txt notes.md warm/out"), "changed\nstaged\nscratch\nbuilt\n");
+    assert.equal(sh(to, "git diff --cached --name-only"), "big.bin\ns.txt\n");
+    assert.equal(sh(to, "test -e .git/bree-move || echo gone"), "gone\n");
+    assert.equal(sh(to, "git for-each-ref refs/bree-move"), "");
+  });
+
+  test("a repository origin can't complete moves whole", async () => {
+    const root = tempDir("delta");
+    const sh = (cwd: string, script: string) => {
+      const r = spawnSync("sh", ["-ec", script], { cwd, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    sh(root, `mkdir to && git init -q -b main from && cd from && git config user.email t@t && git config user.name t
+      echo one > a.txt && git add a.txt && git commit -qm only`);
+    const a = await setup({ BREE_WORKSPACE_DIR: path.join(root, "from") }, path.join(root, "sa"));
+    const b = await setup({ BREE_WORKSPACE_DIR: path.join(root, "to") }, path.join(root, "sb"));
+    const archive = await raw(a.r, "POST", "/v1/files/archive", JSON.stringify({ repository: "local" }));
+    assert.equal(archive.headers.get("bree-repository"), "whole");
+    assert.equal((await raw(b.r, "PUT", "/v1/files", archive.body, "application/gzip")).status, 200);
+    assert.equal(sh(path.join(root, "to"), "git log --format=%s && cat a.txt"), "only\none\n");
+
+    sh(root, `rm -rf from/.git/bree-move to && mkdir to && cd from && git remote add origin ../nowhere.git && git update-ref refs/remotes/origin/main HEAD
+      echo two > a.txt`);
+    const local = await raw(a.r, "POST", "/v1/files/archive", JSON.stringify({ repository: "local" }));
+    assert.equal(local.headers.get("bree-repository"), "local");
+    const failed = await raw(b.r, "PUT", "/v1/files", local.body, "application/gzip");
+    assert.equal(failed.status, 409);
+    assert.match(failed.body.toString(), /repository_not_restored/);
+    assert.equal(sh(path.join(root, "to"), "test -e .git || echo none"), "none\n");
+  });
+
+  test("the workspace's repository, tracked files and chosen paths move; nothing else", async () => {
+    const root = tempDir("files");
+    const from = path.join(root, "from");
+    const to = path.join(root, "to");
+    const sh = (cwd: string, script: string) => {
+      const r = spawnSync("sh", ["-ec", script], { cwd, encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    sh(root, "mkdir -p from to");
+    sh(from, `git init -q && git config user.email t@t && git config user.name t
+      echo one > a.txt && mkdir -p lib && echo lib > lib/x.rb && ln -s a.txt link
+      git add . && git commit -qm first
+      echo two > a.txt && echo staged > s.txt && git add s.txt
+      echo scratch > notes.md && mkdir -p tmp && echo f > tmp/fixture && echo junk > junk.txt
+      git commit -qm second --allow-empty`);
+    const a = await setup({ BREE_WORKSPACE_DIR: from }, path.join(root, "sa"));
+    const b = await setup({ BREE_WORKSPACE_DIR: to }, path.join(root, "sb"));
+    const archive = await raw(a.r, "POST", "/v1/files/archive", JSON.stringify({ repository: "whole", paths: ["notes.md", "tmp"] }));
+    assert.equal(archive.status, 200);
+    const put = await raw(b.r, "PUT", "/v1/files", archive.body, "application/gzip");
+    assert.equal(put.status, 200, put.body.toString());
+
+    assert.equal(sh(to, "cat a.txt lib/x.rb s.txt notes.md tmp/fixture"), "two\nlib\nstaged\nscratch\nf\n");
+    assert.equal(sh(to, "readlink link"), "a.txt\n");
+    assert.equal(sh(to, "test -e junk.txt || echo absent"), "absent\n");
+    assert.equal(sh(to, "git log --format=%s"), "second\nfirst\n");
+    assert.equal(sh(to, "git status --porcelain"), sh(from, "git status --porcelain").replace(/\?\? junk.txt\n/, ""));
+
+    const escape = await raw(a.r, "POST", "/v1/files/archive", JSON.stringify({ paths: ["../x"] }));
+    assert.equal(escape.status, 400);
+  });
+});

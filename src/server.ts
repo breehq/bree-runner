@@ -5,6 +5,9 @@ import type { EventLog } from "./eventlog.js";
 import { log } from "./log.js";
 import { HttpError, type Runner } from "./runner.js";
 import type { Workload } from "./workload.js";
+import type { Readable } from "node:stream";
+import { archive, parseArchiveRequest, unpack } from "./files.js";
+import { ArchiveError } from "./tar.js";
 
 type Deps = { config: Config; auth: Authenticator; events: EventLog; runner: Runner; workload: Workload };
 
@@ -27,6 +30,25 @@ async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
     return JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
     throw new HttpError(400, "bad_json", "the body is not valid JSON");
+  }
+}
+
+function sendArchive(res: ServerResponse, stream: Readable, headers: Record<string, string> = {}): void {
+  res.writeHead(200, { "content-type": "application/gzip", "cache-control": "no-store", ...headers });
+  stream.on("error", (err) => {
+    log("error", "archive failed", { error: err.message });
+    res.destroy(err);
+  });
+  stream.pipe(res);
+}
+
+async function receiveArchive<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof ArchiveError) throw new HttpError(400, "bad_archive", err.message);
+    if ((err as NodeJS.ErrnoException).code === "Z_DATA_ERROR") throw new HttpError(400, "bad_archive", "the body isn't a gzipped tar");
+    throw err;
   }
 }
 
@@ -80,6 +102,16 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Pro
     send(res, 200, deps.runner.info());
   } else if (p === "/v1/session" && method === "PUT") {
     send(res, 200, await deps.runner.configureSession(await readJson(req, deps.config.maxBodyBytes)));
+  } else if (p === "/v1/session/archive" && method === "GET") {
+    sendArchive(res, deps.runner.exportSession());
+  } else if (p === "/v1/session/archive" && method === "PUT") {
+    const q = url.searchParams;
+    send(res, 200, await receiveArchive(() => deps.runner.importSession(req, q.get("harness"), q.get("cwd"))));
+  } else if (p === "/v1/files/archive" && method === "POST") {
+    const a = await archive(deps.config.workspace, parseArchiveRequest(await readJson(req, deps.config.maxBodyBytes)));
+    sendArchive(res, a.stream, a.repository ? { "bree-repository": a.repository } : {});
+  } else if (p === "/v1/files" && method === "PUT") {
+    send(res, 200, await receiveArchive(() => unpack(deps.config.workspace, req, deps.config.maxArchiveBytes)));
   } else if (p === "/v1/acp" && method === "POST") {
     const r = await deps.runner.send(await readJson(req, deps.config.maxBodyBytes));
     send(res, r.status, r.body);

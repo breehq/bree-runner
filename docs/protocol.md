@@ -34,6 +34,10 @@ The runner verifies the token against the core's public key from its template. A
 | `PUT /v1/git` | Who commits are by: `{name, email}`, or `null` for nobody. |
 | `POST /v1/services` | Starts an environment's services, `{"services": {name: {run, ready, port, env}}}`, unless they're already running, and waits until each is ready: its `ready` command exits 0 and its `port` on localhost accepts connections (up to 2 minutes). They run detached, beside the harness, so a snapshot captures them. A service without `run` is a container beside the workspace (ADR 0021): the runner only waits for it. 502 `service_exited` if a started service exits first, 504 `service_not_ready` if one isn't ready in time. |
 | `GET /v1/services` | Each service's state: `ready` and `exited`. |
+| `GET /v1/session/archive` | The harness's session files, as a gzipped tar, to resume the session in another sandbox (ADR 0022). |
+| `PUT /v1/session/archive?harness=&cwd=` | Writes another sandbox's session files, before `PUT /v1/session`. 409 once the session is configured. |
+| `POST /v1/files/archive` | A gzipped tar of workspace files: `{"tracked": true}` every file git tracks as it is in the working tree, `paths` any others, relative to the workspace, and `repository` the repository (below). The `bree-repository` header says which form it holds. |
+| `PUT /v1/files` | Extracts a gzipped tar into the workspace, replacing existing files, then rebuilds a repository carried as `local`. 409 `repository_not_restored` if that fails, with the new `.git` removed. |
 | `POST /v1/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0016). |
 
 Errors are JSON, `{"error": "<code>", "message": "…"}`, plus fields named below.
@@ -54,6 +58,8 @@ Returns `{"ok": true, "wake_count": n}` at once. If a session is configured and 
 - **`builtin_tools: false`** (default `true`) turns off the harness's own tools, such as its shell and file editing, leaving only the MCP servers. For Claude Code it sets the SDK's `tools` to none through ACP `_meta.claudeCode.options`. A harness the runner can't do this for gets 400 `unsupported` (Codex, for now).
 - **`model_credential`** says how the organization pays for models: `anthropic_api_key`, `anthropic_oauth_token` (Claude Code) or `openai_api_key` (Codex); another value for the harness gets 400. The harness starts with only the matching variable (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `OPENAI_API_KEY`) set to `placeholder`, and with any other credential variable in the runner's environment removed. The egress gateway injects the real value (ADR 0012).
 - **The model** is set through the session config option whose category is `model`. A harness without one, or a model it rejects, fails the request.
+
+- **`acp_session_id`** resumes that session instead of opening a new one: a session moved here from another sandbox, whose files `PUT /v1/session/archive` wrote first.
 
 The configuration is fixed once set: the same body again returns 200 with `/v1/info`, a different one returns 409 `session_conflict`. If the harness can't start or open the session, 502 `harness_failed`, and the request can be retried. The response's `acp_session_id` is the `sessionId` the core puts in its messages.
 
@@ -99,6 +105,22 @@ The log is written before the message is sent or made visible, and fsynced on ev
 In the state dir: `events.ndjson`, the log; `session.json`, the session configuration and the ACP session id; and `gitconfig`. Everything else is rebuilt from these on start. The first `PUT /v1/session` uses `session/new`; every later harness start uses `session/resume` with the stored id, without replay: the history is in the log already.
 
 **Permission requests are not where rules are enforced.** The gateways do that. The core answers these requests from policy in code, and it treats them as information about what the harness is about to do.
+
+## Moving a session (ADR 0022)
+
+ACP resumes a session by id but can't export one, so the runner copies the harness's own files:
+
+- Claude Code: `~/.claude/projects/<cwd with every non-alphanumeric replaced by ->/` (transcripts, the subagents' among them) and `~/.claude/session-env/`.
+- Codex: `$CODEX_HOME/sessions/` (rollout files; Codex finds a thread missing from its SQLite index by file name).
+
+The core moves a session in this order, streaming each archive from the old sandbox into the new one: `POST /v1/files/archive` into `PUT /v1/files`, `GET /v1/session/archive` into `PUT /v1/session/archive`, then `PUT /v1/session` with `acp_session_id` in the new one. The new runner's log starts at `seq` 1.
+
+The repository moves in one of two forms:
+
+- **`whole`:** `.git` and every tracked file.
+- **`local`:** only the work origin doesn't have. The archive holds `.git/bree-move/`: a git bundle of the commits that aren't reachable from a remote-tracking ref (branches, `refs/stash`, a detached HEAD, and a `git stash create` commit for the index and working tree), the repository's config, and a manifest of refs, HEAD and the commits to fetch. The new runner runs `git init`, fetches those commits from origin (depth 50), unbundles the rest, sets the refs and HEAD, then reads the index and working tree from the stash commit. Untracked files that aren't in `paths`, reflogs, older stash entries and tags don't move. A repository without an origin and remote-tracking refs moves `whole` instead.
+
+Archives are tar with PAX names, of files, directories and symlinks only. An entry may not leave its root or write through a symlink, and a session import writes only the harness's session paths. `BREE_MAX_ARCHIVE_BYTES` (2 GiB) caps what an import extracts.
 
 ## Versioning
 
