@@ -295,7 +295,7 @@ export class Runner {
     try {
       mkdirSync(session.cwd, { recursive: true });
       if (!existsSync(this.gitConfig)) writeGitConfig(this.gitConfig, null);
-      const env = harnessEnv(process.env, session.model_credential ?? null, this.gitConfig);
+      const env = harnessEnv(process.env, session.model_credential, this.gitConfig);
       self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, env, {
         onMessage: (m) => this.fromHarness(self, m),
         onExit: (code, signal) => this.onHarnessExit(self, code, signal),
@@ -428,9 +428,9 @@ function configOf(s: SessionConfig): SessionConfig {
     model: s.model,
     cwd: s.cwd,
     mcp_servers: s.mcp_servers,
-    system_prompt: s.system_prompt ?? null,
-    builtin_tools: s.builtin_tools ?? true,
-    model_credential: s.model_credential ?? null,
+    system_prompt: s.system_prompt,
+    builtin_tools: s.builtin_tools,
+    model_credential: s.model_credential,
   };
 }
 

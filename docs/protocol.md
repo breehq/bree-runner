@@ -38,7 +38,7 @@ The runner verifies the token against the core's public key from its template. A
 | `PUT /v1/session/archive?harness=&cwd=` | Writes another sandbox's session files, before `PUT /v1/session`. 409 once the session is configured. |
 | `POST /v1/files/archive` | A gzipped tar of workspace files: `{"tracked": true}` every file git tracks as it is in the working tree, `paths` any others, relative to the workspace, and `repository` the repository (below). The `bree-repository` header says which form it holds. |
 | `PUT /v1/files` | Extracts a gzipped tar into the workspace, replacing existing files, then rebuilds a repository carried as `local`. 409 `repository_not_restored` if that fails, with the new `.git` removed. |
-| `POST /v1/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0016). |
+| `POST /v1/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0023). |
 
 Errors are JSON, `{"error": "<code>", "message": "…"}`, plus fields named below.
 

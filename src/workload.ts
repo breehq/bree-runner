@@ -7,7 +7,7 @@ import { HttpError } from "./runner.js";
 /**
  * A workspace's own processes, beside the harness (ADR 0016): an environment's
  * services, started and kept running so a snapshot captures them, and commands
- * such as the warm stage's migrations and seeds. A service without `run` is a
+ * such as the warm stage's last check (ADR 0023). A service without `run` is a
  * container beside the workspace (ADR 0021): the runner only waits for it.
  */
 
