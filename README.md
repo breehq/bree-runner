@@ -2,7 +2,7 @@
 
 The process inside each agent sandbox that connects the harness (Claude Code or Codex) to the core.
 
-Part of [Bree](https://github.com/benjaminwood/bree). The vision, architecture and decisions live in the home repo, and this repo is cloned into it as `runner/` by `bin/bootstrap`.
+Part of [Bree](https://github.com/breehq/bree). The vision, architecture and decisions live in the home repo, and this repo is cloned into it as `runner/` by `bin/bootstrap`.
 
 It serves the [core–runner protocol](docs/protocol.md) over HTTP and bridges it to the harness's ACP v2 adapter over stdio: the core sends any JSON-RPC message, and reads everything on the wire from the runner's log.
 
