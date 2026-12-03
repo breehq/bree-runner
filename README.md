@@ -1,10 +1,50 @@
 # bree-runner
 
-The process inside each agent sandbox that connects the harness (Claude Code or Codex) to the core.
+The process inside each agent's sandbox. It runs the harness (Claude Code or
+Codex) and connects it to [`bree-core`](https://github.com/breehq/bree-core),
+over the Agent Client Protocol.
 
-Part of [Bree](https://github.com/breehq/bree). The vision, architecture and decisions live in the home repo, and this repo is cloned into it as `runner/` by `bin/bootstrap`.
+It's part of [Bree](https://github.com/breehq/bree). The vision, architecture
+and decisions live in the home repo, and this repo is cloned into it as
+`runner/` by `bin/bootstrap`.
 
-It serves the [core–runner protocol](docs/protocol.md) over HTTP and bridges it to the harness's ACP v2 adapter over stdio: the core sends any JSON-RPC message, and reads everything on the wire from the runner's log.
+## What it does
+
+**A generic ACP bridge** ([ADR 0020](https://github.com/breehq/bree/blob/main/docs/decisions/0020-acp-bridge-runs-direct-tasks.md)).
+The runner starts the harness through its ACP v2 adapter and owns the session's
+lifecycle. The core sends it any JSON-RPC message, which it forwards to the
+harness unchanged, so a message steers work in progress as soon as it
+arrives. The runner doesn't interpret what it relays, and a new ACP feature
+needs no change here.
+
+**A durable log.** Everything on the wire, in both directions, goes into an
+append-only log in the sandbox, and the core reads it from a cursor. Agent
+sandboxes are suspended when idle and resumed on demand, so nothing is lost
+in between: after a cold boot, the runner restarts the harness and resumes
+its session (`session/resume`) where it left off.
+
+**Never dials out to the core.** The core reaches the runner inbound,
+through Agent Substrate's router, which also wakes a suspended sandbox. Each
+request carries a short-lived token the core signs (EdDSA), addressed to this
+sandbox alone and never accepted twice.
+
+**Holds no credentials** ([ADR 0003](https://github.com/breehq/bree/blob/main/docs/decisions/0003-credentials-never-in-sandbox.md)).
+The harness gets a placeholder model key, which Substrate's egress gateway
+replaces with the real one on the way out, and the core's tool gateway as its
+MCP server.
+
+**Harness parity.** Claude Code and Codex are equals. Everything specific to
+one harness lives here, never in the core.
+
+**Moves between sandboxes** ([ADR 0022](https://github.com/breehq/bree/blob/main/docs/decisions/0022-agents-change-their-environment.md)).
+When an agent moves into a new build of its environment, the runner exports
+the harness's session files and the workspace's own work, and the runner in
+the new sandbox imports them and resumes the same session.
+
+**Fails closed.** A harness request the core doesn't answer gets an error, an
+unknown token gets 401, and a session that can't load fails loudly.
+
+The contract with the core is [docs/protocol.md](docs/protocol.md).
 
 ## Build and test
 
