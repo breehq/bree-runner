@@ -119,3 +119,8 @@ Logs are JSON lines on stderr. The harness's stderr passes through.
 - `scripts/smoke.ts`: one real prompt against a real harness
 
 Versions in use: ACP protocol version 2 (Preview); `@agentclientprotocol/sdk` 2.12.0 for the tests' fake agent and types; adapters `@agentclientprotocol/claude-agent-acp` 0.113.0 and `@agentclientprotocol/codex-acp` 2.12.1.
+
+## License
+
+[PolyForm Shield 1.0.0](LICENSE.md): you may use, change and run Bree for
+any purpose except providing a product that competes with it.

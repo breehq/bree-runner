@@ -25,5 +25,6 @@
   },
   "files": [
     "dist/src"
-  ]
+  ],
+  "license": "SEE LICENSE IN LICENSE.md"
 }
