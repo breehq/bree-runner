@@ -115,6 +115,7 @@ Types:
 - `harness_started`: with `resumed`, `acp_session_id`, `harness` and `harness_info`. After a resume, the harness's `state_update` before it says what the session is doing.
 - `harness_exited`: with `code` and `signal`.
 - `wake`: with `wake_count`.
+- `signal`: with `signal`, the runner received a signal it outlives: `SIGTERM`, which Substrate sends when it evicts the actor from its worker. The runner keeps running; the core should suspend the actor so it can resume on another worker.
 - `exec_started`: a keyed exec, with `id` and its `request` (`command`, `env`, `cwd`, `timeout_s`).
 - `exec_finished`: with `id` and its `result` (`exit_code`, `output`, `seconds`, `timed_out`, and `interrupted` if a cold start cut it off).
 
@@ -154,6 +155,7 @@ Changes within a major version are additive. `features` in `GET /v1/info` names 
 
 - `epoch`: epoch fencing (above).
 - `exec_id`: keyed `POST /v1/exec` and `GET /v1/exec/<id>`.
+- `signal_event`: the `signal` log entry.
 
 ## Open
 

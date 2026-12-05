@@ -38,7 +38,10 @@ async function main(): Promise<void> {
   });
 
   // Substrate sends SIGTERM on eviction; the core suspends the actor instead of letting it exit.
-  process.on("SIGTERM", () => log("info", "ignoring SIGTERM"));
+  process.on("SIGTERM", () => {
+    log("info", "ignoring SIGTERM");
+    events.append("signal", { signal: "SIGTERM" });
+  });
   process.on("SIGINT", () => {
     log("info", "SIGINT: exiting");
     runner.shutdown();

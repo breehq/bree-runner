@@ -1,7 +1,7 @@
 import { closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import path from "node:path";
 
-export type EventType = "acp" | "harness_started" | "harness_exited" | "wake" | "exec_started" | "exec_finished";
+export type EventType = "acp" | "harness_started" | "harness_exited" | "wake" | "exec_started" | "exec_finished" | "signal";
 
 export type RunnerEvent = {
   seq: number;

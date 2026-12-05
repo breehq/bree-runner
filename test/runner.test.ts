@@ -390,6 +390,17 @@ describe("the harness's requests", () => {
   });
 });
 
+describe("eviction", () => {
+  test("SIGTERM is logged for the core and the runner keeps serving", async () => {
+    const { r, c } = await setup();
+    assert.ok((await c.req("GET", "/v1/info")).body.features.includes("signal_event"));
+    r.proc.kill("SIGTERM");
+    const { event } = await c.waitFor((e) => e.type === "signal");
+    assert.equal(event.signal, "SIGTERM");
+    assert.equal((await c.req("GET", "/v1/info")).status, 200);
+  });
+});
+
 describe("restarts", () => {
   test("cold restart resumes the ACP session and continues the log", async () => {
     const first = await setup();

@@ -25,7 +25,7 @@ import type { Readable } from "node:stream";
 export const PROTOCOL_VERSIONS = ["v1"] as const;
 export const ACP_PROTOCOL_VERSION = 2;
 /** Additions to protocol v1 that the core can't assume of an older runner. */
-export const FEATURES = ["epoch", "exec_id"];
+export const FEATURES = ["epoch", "exec_id", "signal_event"];
 
 /** Methods for the session's lifecycle, which the runner owns. */
 const RUNNER_OWNED = new Set([
