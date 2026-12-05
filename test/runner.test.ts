@@ -88,9 +88,9 @@ describe("epoch fencing", () => {
     assert.equal((await call(first.r, 0, "POST", "/v1/exec", { command: `touch ${marker}` })).status, 409);
     assert.equal(existsSync(marker), false, "a stale owner's command never runs");
 
-    assert.equal((await call(first.r, undefined)).status, 200, "a core that doesn't fence passes");
+    assert.equal((await call(first.r, undefined)).status, 409, "once fenced, a token needs an epoch");
     for (const bad of [-1, 1.5, "8"]) assert.equal((await call(first.r, bad)).status, 401, `epoch ${JSON.stringify(bad)}`);
-    assert.equal((await call(first.r, undefined)).body.epoch, 7, "a refused token raises nothing");
+    assert.equal((await call(first.r, 7)).body.epoch, 7, "a refused token raises nothing");
 
     await first.r.kill();
     const second = await setup({}, first.stateDir);

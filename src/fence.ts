@@ -5,8 +5,9 @@ import { HttpError } from "./runner.js";
 
 /**
  * The highest owner epoch the core has presented (ADR 0028). A request with a
- * lower one comes from a deposed owner and is refused; one without an epoch
- * comes from a core that doesn't fence, and passes.
+ * lower one comes from a deposed owner and is refused. One without an epoch
+ * passes only until the first epoch arrives: after that, only a fencing core
+ * may act.
  */
 export class Fence {
   private readonly file: string;
@@ -28,7 +29,10 @@ export class Fence {
   }
 
   check(epoch: number | undefined): void {
-    if (epoch === undefined) return;
+    if (epoch === undefined) {
+      if (this.highest === null) return;
+      throw new HttpError(409, "stale_owner", `an epoch is required since ${this.highest}`, { epoch: this.highest });
+    }
     if (this.highest !== null && epoch < this.highest) {
       throw new HttpError(409, "stale_owner", `epoch ${epoch} is older than ${this.highest}`, { epoch: this.highest });
     }

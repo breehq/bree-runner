@@ -28,7 +28,7 @@ A token may carry `epoch`, a non-negative integer: the claim epoch of the coordi
 
 - an epoch lower than that gets 409 `stale_owner`, with `epoch` the highest, on every endpoint, reads included, so a deposed owner learns at once;
 - an equal or higher one is accepted, and a higher one becomes the highest;
-- a token without `epoch` is accepted as before, from a core that doesn't fence;
+- a token without `epoch` is accepted only until the runner has accepted one, then gets 409 `stale_owner`: once any owner fences, every owner must;
 - an `epoch` that isn't a non-negative integer gets a 401.
 
 `GET /v1/info` returns the highest as `epoch` (`null` before the first).
