@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { connect } from "node:net";
+import type { EventLog } from "./eventlog.js";
 import { log } from "./log.js";
 import { HttpError } from "./runner.js";
 
@@ -18,6 +19,10 @@ const READY_TIMEOUT_MS = 120_000;
 const WORKDIR = existsSync("/workspace") ? "/workspace" : process.cwd();
 const OUTPUT_LIMIT = 1 << 20;
 
+export type ExecResult = { exit_code: number | null; output: string; seconds: number; timed_out: boolean; interrupted?: boolean };
+type ExecRequest = { command: string; env: Record<string, string>; cwd: string | null; timeout_s: number };
+type Exec = { request: ExecRequest; result: ExecResult | null; done: Promise<ExecResult> };
+
 function parseEnv(v: unknown, where: string): Record<string, string> {
   if (v === undefined || v === null) return {};
   if (typeof v !== "object" || Array.isArray(v)) throw new HttpError(400, "bad_request", `${where} must be an object`);
@@ -33,7 +38,7 @@ function str(v: unknown, where: string): string {
 }
 
 /** Runs `command` with `sh -c`, returning its exit code and combined output. */
-export function runCommand(command: string, opts: { env?: Record<string, string>; cwd?: string; timeoutMs?: number }): Promise<{ exit_code: number | null; output: string; seconds: number; timed_out: boolean }> {
+export function runCommand(command: string, opts: { env?: Record<string, string>; cwd?: string; timeoutMs?: number }): Promise<ExecResult> {
   const started = Date.now();
   return new Promise((resolve) => {
     const child = spawn("/bin/sh", ["-c", command], {
@@ -60,6 +65,13 @@ export function runCommand(command: string, opts: { env?: Record<string, string>
       resolve({ exit_code: null, output: String(err), seconds: (Date.now() - started) / 1000, timed_out: false });
     });
   });
+}
+
+function parseExec(b: Record<string, unknown>): ExecRequest {
+  const command = str(b.command, "command");
+  const timeout = b.timeout_s === undefined ? 1800 : Number(b.timeout_s);
+  if (!Number.isFinite(timeout) || timeout <= 0) throw new HttpError(400, "bad_request", "timeout_s must be a positive number");
+  return { command, env: parseEnv(b.env, "env"), cwd: typeof b.cwd === "string" ? b.cwd : null, timeout_s: timeout };
 }
 
 function parseService(name: string, raw: unknown): ServiceSpec {
@@ -93,6 +105,9 @@ function accepts(port: number): Promise<boolean> {
 
 export class Workload {
   private services = new Map<string, ServiceState>();
+  private readonly execs = new Map<string, Exec>();
+
+  constructor(private readonly events: EventLog) {}
 
   /** Starts the named services that aren't running, then waits until each is ready. */
   async startServices(body: unknown): Promise<{ services: Record<string, { ready: boolean; exited: number | null }> }> {
@@ -161,13 +176,63 @@ export class Workload {
     return true;
   }
 
-  /** Runs one command to completion, such as the warm stage's. */
-  async exec(body: unknown): Promise<{ exit_code: number | null; output: string; seconds: number; timed_out: boolean }> {
+  /**
+   * Runs one command to completion, such as the warm stage's. With an `id` it
+   * runs once: a repeat waits for the same execution, or returns its outcome.
+   */
+  async exec(body: unknown): Promise<ExecResult & { id?: string }> {
     const b = (body ?? {}) as Record<string, unknown>;
-    const command = str(b.command, "command");
-    const timeout = b.timeout_s === undefined ? 1800 : Number(b.timeout_s);
-    if (!Number.isFinite(timeout) || timeout <= 0) throw new HttpError(400, "bad_request", "timeout_s must be a positive number");
-    const result = await runCommand(command, { env: parseEnv(b.env, "env"), cwd: typeof b.cwd === "string" ? b.cwd : undefined, timeoutMs: timeout * 1000 });
+    const request = parseExec(b);
+    if (b.id === undefined) return this.run(request);
+    if (typeof b.id !== "string" || !/^[\x21-\x7e]{1,200}$/.test(b.id)) {
+      throw new HttpError(400, "bad_request", "id must be 1 to 200 printable ASCII characters");
+    }
+    const id = b.id;
+    const known = this.execs.get(id);
+    if (known) {
+      if (JSON.stringify(known.request) !== JSON.stringify(request)) {
+        throw new HttpError(409, "exec_conflict", `exec ${id} was submitted with a different request`);
+      }
+      return { id, ...(await known.done) };
+    }
+    this.events.append("exec_started", { id, request });
+    const exec = { request, result: null } as Exec;
+    exec.done = this.run(request).then((result) => {
+      exec.result = result;
+      this.events.append("exec_finished", { id, result });
+      return result;
+    });
+    this.execs.set(id, exec);
+    return { id, ...(await exec.done) };
+  }
+
+  execStatus(id: string): { id: string; state: "running" | "finished"; result: ExecResult | null } {
+    const exec = this.execs.get(id);
+    if (!exec) throw new HttpError(404, "exec_not_found", `no exec with id ${id}`);
+    return { id, state: exec.result ? "finished" : "running", result: exec.result };
+  }
+
+  /** Rebuilds keyed execs from the log. One a cold start cut off is finished as interrupted. */
+  recover(): void {
+    for (const e of this.events.all()) {
+      if (e.type === "exec_started") {
+        this.execs.set(e.id as string, { request: e.request as ExecRequest, result: null } as Exec);
+      } else if (e.type === "exec_finished") {
+        const exec = this.execs.get(e.id as string);
+        if (exec) exec.result = e.result as ExecResult;
+      }
+    }
+    for (const [id, exec] of this.execs) {
+      if (!exec.result) {
+        exec.result = { exit_code: null, output: "the runner restarted before the command finished", seconds: 0, timed_out: false, interrupted: true };
+        this.events.append("exec_finished", { id, result: exec.result });
+      }
+      exec.done = Promise.resolve(exec.result);
+    }
+  }
+
+  private async run(r: ExecRequest): Promise<ExecResult> {
+    const result = await runCommand(r.command, { env: r.env, cwd: r.cwd ?? undefined, timeoutMs: r.timeout_s * 1000 });
     log("info", "exec finished", { exit_code: result.exit_code, seconds: result.seconds, timed_out: result.timed_out });
     return result;
   }

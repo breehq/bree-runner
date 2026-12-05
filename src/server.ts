@@ -128,6 +128,14 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Pro
     send(res, 200, deps.workload.status());
   } else if (p === "/v1/exec" && method === "POST") {
     send(res, 200, await deps.workload.exec(await readJson(req, deps.config.maxBodyBytes)));
+  } else if (p.startsWith("/v1/exec/") && method === "GET") {
+    let id;
+    try {
+      id = decodeURIComponent(p.slice("/v1/exec/".length));
+    } catch {
+      throw new HttpError(400, "bad_request", "the exec id is not valid percent-encoding");
+    }
+    send(res, 200, deps.workload.execStatus(id));
   } else {
     throw new HttpError(404, "not_found", `${method} ${p}`);
   }

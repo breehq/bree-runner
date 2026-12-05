@@ -27,8 +27,10 @@ async function main(): Promise<void> {
   const fence = new Fence(config.stateDir);
   const runner = new Runner(config, events, { name: "bree-runner", version: pkg.version }, fence);
   runner.recover();
+  const workload = new Workload(events);
+  workload.recover();
 
-  const server = createRunnerServer({ config, auth, fence, events, runner, workload: new Workload() });
+  const server = createRunnerServer({ config, auth, fence, events, runner, workload });
   server.listen(config.port, config.host, () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : config.port;

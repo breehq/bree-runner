@@ -49,7 +49,8 @@ A token may carry `epoch`, a non-negative integer: the claim epoch of the coordi
 | `PUT /v1/session/archive?harness=&cwd=` | Writes another sandbox's session files, before `PUT /v1/session`. 409 once the session is configured. |
 | `POST /v1/files/archive` | A gzipped tar of workspace files: `{"tracked": true}` every file git tracks as it is in the working tree, `paths` any others, relative to the workspace, and `repository` the repository (below). The `bree-repository` header says which form it holds. |
 | `PUT /v1/files` | Extracts a gzipped tar into the workspace, replacing existing files, then rebuilds a repository carried as `local`. 409 `repository_not_restored` if that fails, with the new `.git` removed. |
-| `POST /v1/exec` | Runs `{"command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB) and `seconds`. Used for the warm stage (ADR 0023). |
+| `POST /v1/exec` | Runs `{"id", "command", "env", "cwd", "timeout_s"}` with `sh -c` in `/workspace` and returns `exit_code`, `output` (combined, up to 1 MiB), `seconds` and `timed_out`. Used for the warm stage (ADR 0023) and checkouts. With `id`, it runs once (below). |
+| `GET /v1/exec/<id>` | A keyed exec's state: `running`, or `finished` with its `result`. 404 `exec_not_found`. |
 
 Errors are JSON, `{"error": "<code>", "message": "…"}`, plus fields named below.
 
@@ -84,6 +85,16 @@ The body is one JSON-RPC 2.0 message, forwarded to the harness unchanged after i
 
 The session's lifecycle is the runner's: `initialize`, `session/new`, `session/resume`, `session/close`, `session/delete`, `auth/login` and `auth/logout` get 403 `runner_owned`. 409 `session_not_configured` comes before `PUT /v1/session`, and 502 `harness_failed` if the harness can't be started. A message that arrives while the harness is starting waits for it.
 
+### `POST /v1/exec` with `id` (feature `exec_id`)
+
+`id` is the caller's key for the execution: 1 to 200 printable ASCII characters, such as a build's warm stage or a workspace's checkout. The first request with an id logs `exec_started`, runs the command and logs `exec_finished`. A request with an id already used never runs the command again:
+
+- while it runs, the request waits for it and returns the same outcome, so a caller that lost its connection, or a new owner of the agent, re-attaches by sending the same request;
+- once it has ended, the request returns its outcome at once;
+- with a different `command`, `env`, `cwd` or `timeout_s`, it gets 409 `exec_conflict`.
+
+The response is the outcome plus `id`. An exec still running when the runner cold-starts is finished at start with `exit_code: null` and `interrupted: true`, and isn't run again. Ids are remembered for the life of the log. Without `id`, the command runs every time and nothing is logged.
+
 ### `GET /v1/log`
 
 `after` is exclusive and defaults to 0, so `after=0` reads the whole log. `wait` defaults to 0, which returns what's there and ends. Otherwise the response streams new entries until `wait` seconds pass. `seq` starts at 1 and has no gaps.
@@ -104,6 +115,8 @@ Types:
 - `harness_started`: with `resumed`, `acp_session_id`, `harness` and `harness_info`. After a resume, the harness's `state_update` before it says what the session is doing.
 - `harness_exited`: with `code` and `signal`.
 - `wake`: with `wake_count`.
+- `exec_started`: a keyed exec, with `id` and its `request` (`command`, `env`, `cwd`, `timeout_s`).
+- `exec_finished`: with `id` and its `result` (`exit_code`, `output`, `seconds`, `timed_out`, and `interrupted` if a cold start cut it off).
 
 **The runner answers on someone's behalf when nobody else will:**
 - A request of the core's that the harness can't answer, because it exited or the runner restarted, gets an error answer with code -32603.
@@ -140,6 +153,7 @@ Paths carry the major version (`/v1/...`). `GET /v1/info` lists the versions sup
 Changes within a major version are additive. `features` in `GET /v1/info` names the additions a runner has, because runners in older snapshots lack them:
 
 - `epoch`: epoch fencing (above).
+- `exec_id`: keyed `POST /v1/exec` and `GET /v1/exec/<id>`.
 
 ## Open
 

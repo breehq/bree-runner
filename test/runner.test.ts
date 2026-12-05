@@ -263,6 +263,82 @@ describe("workload", () => {
   });
 });
 
+describe("keyed exec", () => {
+  test("an id runs the command once; a repeat waits for it or returns its outcome, also from the log", async () => {
+    const { c, stateDir } = await setup();
+    const runs = path.join(stateDir, "..", "runs");
+    const body = { id: "warm-1", command: `echo run >> ${runs}; sleep 0.5; echo done`, timeout_s: 30 };
+
+    const [a, b] = await Promise.all([c.req("POST", "/v1/exec", body), c.req("POST", "/v1/exec", body)]);
+    assert.equal(a.status, 200, JSON.stringify(a.body));
+    assert.deepEqual(a.body, b.body, "the repeat waited for the same execution");
+    assert.equal(a.body.id, "warm-1");
+    assert.equal(a.body.exit_code, 0);
+    assert.match(a.body.output, /done/);
+    assert.deepEqual((await c.req("POST", "/v1/exec", body)).body, a.body, "a repeat after it ended");
+    assert.equal(readFileSync(runs, "utf8"), "run\n", "one run");
+
+    const status = await c.req("GET", "/v1/exec/warm-1");
+    assert.deepEqual(status.body, { id: "warm-1", state: "finished", result: { exit_code: 0, output: a.body.output, seconds: a.body.seconds, timed_out: false } });
+    const events = await c.events(0);
+    const started = events.filter((e) => e.type === "exec_started");
+    const finished = events.filter((e) => e.type === "exec_finished");
+    assert.deepEqual(started.map((e) => e.id), ["warm-1"]);
+    assert.deepEqual(finished.map((e) => [e.id, e.result.exit_code]), [["warm-1", 0]]);
+    assert.ok(started[0].seq < finished[0].seq);
+
+    const conflict = await c.req("POST", "/v1/exec", { ...body, command: "true" });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error, "exec_conflict");
+    assert.equal((await c.req("GET", "/v1/exec/nope")).status, 404);
+    assert.equal((await c.req("POST", "/v1/exec", { id: "", command: "true" })).status, 400);
+    assert.ok((await c.req("GET", "/v1/info")).body.features.includes("exec_id"));
+  });
+
+  test("a caller whose connection broke re-attaches by id", async () => {
+    const { r, c, stateDir } = await setup();
+    const runs = path.join(stateDir, "..", "runs");
+    const body = { id: "checkout", command: `echo run >> ${runs}; sleep 1; echo cloned`, timeout_s: 30 };
+    const gone = new AbortController();
+    const first = fetch(`${r.base}/v1/exec`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${await token(k)}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: gone.signal,
+    }).catch(() => null);
+    await c.waitFor((e) => e.type === "exec_started");
+    gone.abort();
+    await first;
+    assert.equal((await c.req("GET", "/v1/exec/checkout")).body.state, "running");
+
+    const again = await c.req("POST", "/v1/exec", body);
+    assert.equal(again.body.exit_code, 0);
+    assert.match(again.body.output, /cloned/);
+    assert.equal(readFileSync(runs, "utf8"), "run\n", "one run");
+  });
+
+  test("an exec a cold restart cut off is finished as interrupted, and never runs again", async () => {
+    const first = await setup();
+    const runs = path.join(first.stateDir, "..", "runs");
+    const body = { id: "long", command: `echo run >> ${runs}; sleep 2`, timeout_s: 30 };
+    void first.c.req("POST", "/v1/exec", body).catch(() => null);
+    await first.c.waitFor((e) => e.type === "exec_started");
+    await first.r.kill();
+
+    const second = await setup({}, first.stateDir);
+    const status = await second.c.req("GET", "/v1/exec/long");
+    assert.equal(status.body.state, "finished");
+    assert.equal(status.body.result.interrupted, true);
+    assert.equal(status.body.result.exit_code, null);
+    const again = await second.c.req("POST", "/v1/exec", body);
+    assert.equal(again.body.interrupted, true);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(readFileSync(runs, "utf8"), "run\n", "not run again");
+    const finished = (await second.c.events(0)).filter((e) => e.type === "exec_finished");
+    assert.deepEqual(finished.map((e) => [e.id, e.result.interrupted]), [["long", true]]);
+  });
+});
+
 describe("image services", () => {
   test("the runner doesn't start them; it waits until their port accepts connections", async () => {
     const { c } = await setup();
