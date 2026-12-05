@@ -22,10 +22,10 @@ export async function keys(): Promise<Keys> {
 
 export async function token(
   k: Keys,
-  opts: { aud?: string; expIn?: number; jti?: string; key?: CryptoKey } = {},
+  opts: { aud?: string; expIn?: number; jti?: string; key?: CryptoKey; epoch?: unknown } = {},
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({})
+  return new SignJWT(opts.epoch === undefined ? {} : { epoch: opts.epoch })
     .setProtectedHeader({ alg: "EdDSA" })
     .setAudience(opts.aud ?? ACTOR)
     .setIssuedAt(now)

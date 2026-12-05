@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { Authenticator } from "./auth.js";
 import { ConfigError, loadConfig } from "./config.js";
 import { EventLog } from "./eventlog.js";
+import { Fence } from "./fence.js";
 import { log } from "./log.js";
 import { Runner } from "./runner.js";
 import { createRunnerServer } from "./server.js";
@@ -23,10 +24,11 @@ async function main(): Promise<void> {
   });
   await auth.init();
   const events = new EventLog(config.stateDir);
-  const runner = new Runner(config, events, { name: "bree-runner", version: pkg.version });
+  const fence = new Fence(config.stateDir);
+  const runner = new Runner(config, events, { name: "bree-runner", version: pkg.version }, fence);
   runner.recover();
 
-  const server = createRunnerServer({ config, auth, events, runner, workload: new Workload() });
+  const server = createRunnerServer({ config, auth, fence, events, runner, workload: new Workload() });
   server.listen(config.port, config.host, () => {
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : config.port;

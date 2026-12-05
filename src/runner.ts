@@ -3,6 +3,7 @@ import path from "node:path";
 import type { McpServer, SessionConfigOption } from "@agentclientprotocol/sdk/experimental/v2";
 import { HARNESSES, type Config, type HarnessName } from "./config.js";
 import type { EventLog } from "./eventlog.js";
+import type { Fence } from "./fence.js";
 import { writeGitConfig, type GitIdentity } from "./gitconfig.js";
 import { Harness, RUNNER_ID_PREFIX, type ClientInfo } from "./harness.js";
 import {
@@ -23,6 +24,8 @@ import type { Readable } from "node:stream";
 
 export const PROTOCOL_VERSIONS = ["v1"] as const;
 export const ACP_PROTOCOL_VERSION = 2;
+/** Additions to protocol v1 that the core can't assume of an older runner. */
+export const FEATURES = ["epoch"];
 
 /** Methods for the session's lifecycle, which the runner owns. */
 const RUNNER_OWNED = new Set([
@@ -122,6 +125,7 @@ export class Runner {
     private readonly config: Config,
     private readonly events: EventLog,
     private readonly clientInfo: ClientInfo,
+    private readonly fence: Fence,
   ) {
     this.sessionFile = path.join(config.stateDir, "session.json");
     this.gitConfig = path.join(config.stateDir, "gitconfig");
@@ -160,6 +164,7 @@ export class Runner {
   info(): Record<string, unknown> {
     return {
       protocol_versions: PROTOCOL_VERSIONS,
+      features: FEATURES,
       acp_protocol_version: ACP_PROTOCOL_VERSION,
       runner_version: this.clientInfo.version,
       harness: this.session?.harness ?? null,
@@ -171,6 +176,7 @@ export class Runner {
       acp_session_id: this.session?.acp_session_id ?? null,
       wake_count: this.wakeCount,
       last_seq: this.events.lastSeq,
+      epoch: this.fence.epoch,
     };
   }
 

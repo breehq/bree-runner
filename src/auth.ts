@@ -32,7 +32,7 @@ export class Authenticator {
   }
 
   /** Verifies a bearer token and burns its jti. Throws AuthError on any failure. */
-  async verify(header: string | undefined): Promise<void> {
+  async verify(header: string | undefined): Promise<{ epoch: number | undefined }> {
     if (!this.key) throw new Error("Authenticator not initialized");
     const match = header?.match(/^Bearer\s+(\S+)$/i);
     if (!match?.[1]) throw new AuthError("missing bearer token");
@@ -59,9 +59,15 @@ export class Authenticator {
     this.prune(now);
     if (this.seen.has(jti)) throw new AuthError("token reused");
     this.seen.set(jti, exp + this.opts.clockToleranceSec);
+    if (payload.epoch !== undefined && !isEpoch(payload.epoch)) throw new AuthError("epoch must be a non-negative integer");
+    return { epoch: payload.epoch as number | undefined };
   }
 
   private prune(now: number): void {
     for (const [jti, until] of this.seen) if (until < now) this.seen.delete(jti);
   }
+}
+
+export function isEpoch(v: unknown): v is number {
+  return Number.isSafeInteger(v) && (v as number) >= 0;
 }

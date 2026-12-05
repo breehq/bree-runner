@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -55,6 +55,47 @@ describe("auth", () => {
     const once = await token(k);
     assert.equal(await get(once), 200);
     assert.equal(await get(once), 401, "reused jti");
+  });
+});
+
+describe("epoch fencing", () => {
+  test("a lower epoch is refused, reads included; the highest survives a cold restart", async () => {
+    const first = await setup();
+    const call = async (r: RunningRunner, epoch: unknown, method = "GET", p = "/v1/info", body?: unknown) => {
+      const res = await fetch(r.base + p, {
+        method,
+        headers: { authorization: `Bearer ${await token(k, { epoch })}`, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: res.status, body: (await res.json().catch(() => null)) as any };
+    };
+
+    const fresh = await call(first.r, undefined);
+    assert.equal(fresh.status, 200);
+    assert.ok(fresh.body.features.includes("epoch"));
+    assert.equal(fresh.body.epoch, null);
+
+    assert.equal((await call(first.r, 5)).body.epoch, 5);
+    assert.equal((await call(first.r, 7)).body.epoch, 7);
+    assert.equal((await call(first.r, 7)).status, 200, "the same owner again");
+
+    const stale = await call(first.r, 6);
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.error, "stale_owner");
+    assert.equal(stale.body.epoch, 7);
+    assert.equal((await call(first.r, 6, "GET", "/v1/log?after=0")).status, 409, "reads are fenced too");
+    const marker = path.join(first.stateDir, "..", "stale-exec");
+    assert.equal((await call(first.r, 0, "POST", "/v1/exec", { command: `touch ${marker}` })).status, 409);
+    assert.equal(existsSync(marker), false, "a stale owner's command never runs");
+
+    assert.equal((await call(first.r, undefined)).status, 200, "a core that doesn't fence passes");
+    for (const bad of [-1, 1.5, "8"]) assert.equal((await call(first.r, bad)).status, 401, `epoch ${JSON.stringify(bad)}`);
+    assert.equal((await call(first.r, undefined)).body.epoch, 7, "a refused token raises nothing");
+
+    await first.r.kill();
+    const second = await setup({}, first.stateDir);
+    assert.equal((await call(second.r, 6)).status, 409);
+    assert.equal((await call(second.r, 8)).body.epoch, 8);
   });
 });
 

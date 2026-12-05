@@ -22,12 +22,23 @@ One algorithm is accepted (EdDSA by default). `exp`, `jti` and `aud` are require
 
 The runner verifies the token against the core's public key from its template. Anything that fails verification gets a 401. The router's mTLS allowlist proves the caller is *a* trusted client. The JWT proves the core meant *this* session.
 
+### Epoch fencing (feature `epoch`)
+
+A token may carry `epoch`, a non-negative integer: the claim epoch of the coordinator that owns this agent, which rises with every change of owner (ADR 0028). The runner keeps the highest epoch it has accepted in `epoch.json`, written atomically before the request is served:
+
+- an epoch lower than that gets 409 `stale_owner`, with `epoch` the highest, on every endpoint, reads included, so a deposed owner learns at once;
+- an equal or higher one is accepted, and a higher one becomes the highest;
+- a token without `epoch` is accepted as before, from a core that doesn't fence;
+- an `epoch` that isn't a non-negative integer gets a 401.
+
+`GET /v1/info` returns the highest as `epoch` (`null` before the first).
+
 ## Endpoints
 
 | Method and path | Purpose |
 |---|---|
 | `GET /healthz` | The wakeup probe. Returns 200 once the runner is serving. Each call records a **wake**, and after a cold boot it restarts the harness and resumes the session. No auth: it carries no data. |
-| `GET /v1/info` | Protocol versions, the runner's version, the harness and its ACP `info` and `capabilities`, harness and session state, the ACP session id, wake count, last `seq`. |
+| `GET /v1/info` | Protocol versions, `features` (below), the runner's version, the harness and its ACP `info` and `capabilities`, harness and session state, the ACP session id, wake count, last `seq`. |
 | `PUT /v1/session` | Configures the session and opens it. Idempotent. |
 | `POST /v1/acp` | One JSON-RPC message for the harness: a request, a notification, or the answer to one of the harness's requests. 202; the answer, if any, arrives in the log. |
 | `GET /v1/log?after=<seq>&wait=<s>` | The **log** from `seq` onward, as NDJSON, streamed until `wait` expires (at most 60 s). The client reconnects with the last `seq` it saw. |
@@ -102,7 +113,7 @@ The log is written before the message is sent or made visible, and fsynced on ev
 
 ## State on disk
 
-In the state dir: `events.ndjson`, the log; `session.json`, the session configuration and the ACP session id; and `gitconfig`. Everything else is rebuilt from these on start. The first `PUT /v1/session` uses `session/new`; every later harness start uses `session/resume` with the stored id, without replay: the history is in the log already.
+In the state dir: `events.ndjson`, the log; `session.json`, the session configuration and the ACP session id; `epoch.json`, the highest owner epoch; and `gitconfig`. Everything else is rebuilt from these on start. The first `PUT /v1/session` uses `session/new`; every later harness start uses `session/resume` with the stored id, without replay: the history is in the log already.
 
 **Permission requests are not where rules are enforced.** The gateways do that. The core answers these requests from policy in code, and it treats them as information about what the harness is about to do.
 
@@ -125,6 +136,10 @@ Archives are tar with PAX names, of files, directories and symlinks only. An ent
 ## Versioning
 
 Paths carry the major version (`/v1/...`). `GET /v1/info` lists the versions supported and the ACP version spoken with the harness (2). The core refuses a runner whose supported range doesn't overlap its own.
+
+Changes within a major version are additive. `features` in `GET /v1/info` names the additions a runner has, because runners in older snapshots lack them:
+
+- `epoch`: epoch fencing (above).
 
 ## Open
 

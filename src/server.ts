@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { AuthError, type Authenticator } from "./auth.js";
 import type { Config } from "./config.js";
 import type { EventLog } from "./eventlog.js";
+import type { Fence } from "./fence.js";
 import { log } from "./log.js";
 import { HttpError, type Runner } from "./runner.js";
 import type { Workload } from "./workload.js";
@@ -9,7 +10,7 @@ import type { Readable } from "node:stream";
 import { archive, parseArchiveRequest, unpack } from "./files.js";
 import { ArchiveError } from "./tar.js";
 
-type Deps = { config: Config; auth: Authenticator; events: EventLog; runner: Runner; workload: Workload };
+type Deps = { config: Config; auth: Authenticator; fence: Fence; events: EventLog; runner: Runner; workload: Workload };
 
 function send(res: ServerResponse, status: number, body: unknown): void {
   const json = JSON.stringify(body);
@@ -91,12 +92,14 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Pro
     return;
   }
 
+  let claims;
   try {
-    await deps.auth.verify(req.headers.authorization);
+    claims = await deps.auth.verify(req.headers.authorization);
   } catch (err) {
     if (err instanceof AuthError) throw new HttpError(401, "unauthorized", err.message);
     throw err;
   }
+  deps.fence.check(claims.epoch);
 
   if (p === "/v1/info" && method === "GET") {
     send(res, 200, deps.runner.info());
