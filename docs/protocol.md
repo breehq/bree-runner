@@ -45,6 +45,7 @@ A token may carry `epoch`, a non-negative integer: the claim epoch of the coordi
 | `PUT /v1/git` | Who commits are by: `{name, email}`, or `null` for nobody. |
 | `POST /v1/services` | Starts an environment's services, `{"services": {name: {run, ready, port, env}}}`, unless they're already running, and waits until each is ready: its `ready` command exits 0 and its `port` on localhost accepts connections (up to 2 minutes). They run detached, beside the harness, so a snapshot captures them. A service without `run` is a container beside the workspace (ADR 0021): the runner only waits for it. 502 `service_exited` if a started service exits first, 504 `service_not_ready` if one isn't ready in time. |
 | `GET /v1/services` | Each service's state: `ready` and `exited`. |
+| `* /v1/proxy/<port>/<path>` | One HTTP request to the service listening on `port`, on localhost (below). |
 | `GET /v1/session/archive` | The harness's session files, as a gzipped tar, to resume the session in another sandbox (ADR 0022). |
 | `PUT /v1/session/archive?harness=&cwd=` | Writes another sandbox's session files, before `PUT /v1/session`. 409 once the session is configured. |
 | `POST /v1/files/archive` | A gzipped tar of workspace files: `{"tracked": true}` every file git tracks as it is in the working tree, `paths` any others, relative to the workspace, and `repository` the repository (below). The `bree-repository` header says which form it holds. |
@@ -95,6 +96,19 @@ The session's lifecycle is the runner's: `initialize`, `session/new`, `session/r
 
 The response is the outcome plus `id`. An exec still running when the runner cold-starts is finished at start with `exit_code: null` and `interrupted: true`, and isn't run again. Ids are remembered for the life of the log. Without `id`, the command runs every time and nothing is logged.
 
+### `POST /v1/services` (feature `service_restart`)
+
+Each service started is logged as `service_started`, with its spec. A cold boot keeps files but not processes, so on start the runner starts again every command service the log names, in the background, and waits for each to be ready as before.
+
+### `* /v1/proxy/<port>/<path>` (feature `proxy`)
+
+The core reaches a sandbox only through its runner. A proxied request goes to `http://127.0.0.1:<port>/<path>` with the same method, query and body, and its answer comes back with the same status and body:
+
+- `port` must be a service's declared `port`: 404 `service_not_found` otherwise. A service that is still starting, as after a cold boot, is waited for.
+- Only `content-type`, `accept` and `bree-*` headers go through, both ways. The core's token stays with the runner. The answer adds `bree-proxied: <service>`.
+- `bree-proxy-timeout-ms` bounds the whole request, readiness included: 1 ms to 15 minutes, default 60 s. 504 `upstream_timeout` past it.
+- Bodies are capped at `BREE_MAX_BODY_BYTES` both ways: 413 `too_large` for the request, 502 `upstream_too_large` for the answer. 502 `upstream_unreachable` if the connection fails.
+
 ### `GET /v1/log`
 
 `after` is exclusive and defaults to 0, so `after=0` reads the whole log. `wait` defaults to 0, which returns what's there and ends. Otherwise the response streams new entries until `wait` seconds pass. `seq` starts at 1 and has no gaps.
@@ -118,6 +132,7 @@ Types:
 - `signal`: with `signal`, the runner received a signal it outlives: `SIGTERM`, which Substrate sends when it evicts the actor from its worker. The runner keeps running; the core should suspend the actor so it can resume on another worker.
 - `exec_started`: a keyed exec, with `id` and its `request` (`command`, `env`, `cwd`, `timeout_s`).
 - `exec_finished`: with `id` and its `result` (`exit_code`, `output`, `seconds`, `timed_out`, and `interrupted` if a cold start cut it off).
+- `service_started`: with `service` and its `spec`, each time the core starts one.
 
 **The runner answers on someone's behalf when nobody else will:**
 - A request of the core's that the harness can't answer, because it exited or the runner restarted, gets an error answer with code -32603.
@@ -156,6 +171,8 @@ Changes within a major version are additive. `features` in `GET /v1/info` names 
 - `epoch`: epoch fencing (above).
 - `exec_id`: keyed `POST /v1/exec` and `GET /v1/exec/<id>`.
 - `signal_event`: the `signal` log entry.
+- `proxy`: `/v1/proxy/<port>/<path>`.
+- `service_restart`: services logged and started again after a cold boot.
 
 ## Open
 

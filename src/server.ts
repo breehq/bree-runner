@@ -1,4 +1,4 @@
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { AuthError, type Authenticator } from "./auth.js";
 import type { Config } from "./config.js";
 import type { EventLog } from "./eventlog.js";
@@ -81,6 +81,77 @@ function streamEvents(req: IncomingMessage, res: ServerResponse, url: URL, deps:
   req.once("close", done);
 }
 
+const PROXY_MAX_TIMEOUT_MS = 15 * 60_000;
+const PROXY_DEFAULT_TIMEOUT_MS = 60_000;
+
+function forwarded(headers: IncomingHttpHeaders): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (typeof v !== "string") continue;
+    if (k === "content-type" || k === "accept" || (k.startsWith("bree-") && k !== "bree-proxy-timeout-ms")) out[k] = v;
+  }
+  return out;
+}
+
+async function readBody(stream: AsyncIterable<Buffer>, limit: number, tooLarge: () => Error): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.length;
+    if (size > limit) throw tooLarge();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * `/v1/proxy/<port>/<path>`: one HTTP request to a service in the sandbox, on
+ * localhost. The core reaches a sandbox only through its runner, and only a
+ * port a service declared.
+ */
+async function proxy(req: IncomingMessage, res: ServerResponse, url: URL, deps: Deps): Promise<void> {
+  const m = /^\/v1\/proxy\/(\d{1,5})(\/.*)?$/.exec(url.pathname);
+  if (!m) throw new HttpError(404, "not_found", url.pathname);
+  const port = Number(m[1]);
+  const rawTimeout = req.headers["bree-proxy-timeout-ms"];
+  const timeoutMs = rawTimeout === undefined ? PROXY_DEFAULT_TIMEOUT_MS : Number(rawTimeout);
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > PROXY_MAX_TIMEOUT_MS) {
+    throw new HttpError(400, "bad_request", `bree-proxy-timeout-ms must be 1 to ${PROXY_MAX_TIMEOUT_MS}`);
+  }
+  const limit = deps.config.maxBodyBytes;
+  const body = await readBody(req as AsyncIterable<Buffer>, limit, () => new HttpError(413, "too_large", `body exceeds ${limit} bytes`));
+  const deadline = Date.now() + timeoutMs;
+  const service = await deps.workload.serviceOn(port);
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new HttpError(504, "upstream_timeout", `service ${service} wasn't ready within ${timeoutMs} ms`);
+
+  const answer = await new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+    const upstream = httpRequest(
+      { host: "127.0.0.1", port, method: req.method, path: (m[2] ?? "/") + url.search, headers: { ...forwarded(req.headers), "content-length": String(body.length) } },
+      (up) => {
+        readBody(up as AsyncIterable<Buffer>, limit, () => new HttpError(502, "upstream_too_large", `service ${service}'s answer exceeds ${limit} bytes`))
+          .then((b) => resolve({ status: up.statusCode ?? 502, headers: up.headers, body: b }))
+          .catch((err) => {
+            up.destroy();
+            reject(err);
+          });
+      },
+    );
+    const timer = setTimeout(() => {
+      upstream.destroy();
+      reject(new HttpError(504, "upstream_timeout", `service ${service} didn't answer within ${timeoutMs} ms`));
+    }, remaining);
+    upstream.on("close", () => clearTimeout(timer));
+    upstream.on("error", (err) => reject(err instanceof HttpError ? err : new HttpError(502, "upstream_unreachable", `service ${service}: ${err.message}`)));
+    upstream.end(body);
+  });
+
+  const headers: Record<string, string> = { "content-length": String(answer.body.length), "bree-proxied": service };
+  for (const [k, v] of Object.entries(forwarded(answer.headers))) headers[k] = v;
+  res.writeHead(answer.status, headers);
+  res.end(answer.body);
+}
+
 async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Promise<void> {
   const url = new URL(req.url ?? "/", "http://runner");
   const method = req.method ?? "GET";
@@ -128,6 +199,8 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: Deps): Pro
     send(res, 200, deps.workload.status());
   } else if (p === "/v1/exec" && method === "POST") {
     send(res, 200, await deps.workload.exec(await readJson(req, deps.config.maxBodyBytes)));
+  } else if (p.startsWith("/v1/proxy/")) {
+    await proxy(req, res, url, deps);
   } else if (p.startsWith("/v1/exec/") && method === "GET") {
     let id;
     try {

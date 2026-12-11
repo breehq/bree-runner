@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -336,6 +336,94 @@ describe("keyed exec", () => {
     assert.equal(readFileSync(runs, "utf8"), "run\n", "not run again");
     const finished = (await second.c.events(0)).filter((e) => e.type === "exec_finished");
     assert.deepEqual(finished.map((e) => [e.id, e.result.interrupted]), [["long", true]]);
+  });
+});
+
+describe("proxy", () => {
+  const freePort = () =>
+    new Promise<number>((resolve) => {
+      const srv = createServer();
+      srv.listen(0, "127.0.0.1", () => {
+        const port = (srv.address() as AddressInfo).port;
+        srv.close(() => resolve(port));
+      });
+    });
+
+  // An HTTP service that echoes what reached it, writes its pid and counts its starts.
+  const echo = (port: number, dir: string) => {
+    const file = path.join(dir, "echo.cjs");
+    writeFileSync(
+      file,
+      `const fs = require("fs");
+fs.writeFileSync(${JSON.stringify(path.join(dir, "pid"))}, String(process.pid));
+fs.appendFileSync(${JSON.stringify(path.join(dir, "starts"))}, "start\\n");
+require("http").createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => (body += c));
+  req.on("end", () => {
+    if (req.url.startsWith("/slow")) return setTimeout(() => res.end("late"), 2000);
+    res.writeHead(201, { "content-type": "application/json", "bree-echo": "yes", "x-private": "no" });
+    res.end(JSON.stringify({ method: req.method, url: req.url, body, headers: req.headers }));
+  });
+}).listen(${port}, "127.0.0.1");
+`,
+    );
+    return `${JSON.stringify(process.execPath)} ${JSON.stringify(file)}`;
+  };
+
+  const raw = async (r: RunningRunner, method: string, p: string, body?: string, headers: Record<string, string> = {}) => {
+    const res = await fetch(r.base + p, { method, headers: { authorization: `Bearer ${await token(k)}`, ...headers }, body });
+    return { status: res.status, headers: res.headers, text: await res.text() };
+  };
+
+  test("forwards one request to a service's port, waits for it after a cold restart, and refuses others", async () => {
+    const first = await setup();
+    const dir = path.join(first.stateDir, "..");
+    const port = await freePort();
+    const started = await first.c.req("POST", "/v1/services", { services: { worker: { run: echo(port, dir), port } } });
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+
+    assert.equal((await fetch(`${first.r.base}/v1/proxy/${port}/x`, { method: "POST" })).status, 401, "needs a token");
+
+    const res = await raw(first.r, "POST", `/v1/proxy/${port}/a/handle?x=1`, '{"hi":1}', {
+      "content-type": "application/json",
+      "bree-delivery": "d1",
+      cookie: "secret",
+    });
+    assert.equal(res.status, 201);
+    assert.equal(res.headers.get("bree-echo"), "yes");
+    assert.equal(res.headers.get("x-private"), null, "only content-type and bree- headers come back");
+    assert.equal(res.headers.get("bree-proxied"), "worker");
+    const seen = JSON.parse(res.text);
+    assert.equal(seen.method, "POST");
+    assert.equal(seen.url, "/a/handle?x=1");
+    assert.equal(seen.body, '{"hi":1}');
+    assert.equal(seen.headers["bree-delivery"], "d1");
+    assert.equal(seen.headers.cookie, undefined, "only content-type, accept and bree- headers go through");
+    assert.equal(seen.headers.authorization, undefined, "the core's token stays with the runner");
+
+    const unknown = await raw(first.r, "GET", `/v1/proxy/${port === 65535 ? 65534 : port + 1}/`);
+    assert.equal(unknown.status, 404);
+    assert.equal(JSON.parse(unknown.text).error, "service_not_found");
+
+    const slow = await raw(first.r, "GET", `/v1/proxy/${port}/slow`, undefined, { "bree-proxy-timeout-ms": "300" });
+    assert.equal(slow.status, 504);
+    assert.equal(JSON.parse(slow.text).error, "upstream_timeout");
+    assert.equal((await raw(first.r, "GET", `/v1/proxy/${port}/`, undefined, { "bree-proxy-timeout-ms": "0" })).status, 400);
+    assert.ok((await first.c.req("GET", "/v1/info")).body.features.includes("proxy"));
+
+    // A cold boot keeps files, not processes.
+    await first.r.kill();
+    process.kill(Number(readFileSync(path.join(dir, "pid"), "utf8")), "SIGKILL");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const second = await setup({}, first.stateDir);
+    const again = await raw(second.r, "GET", `/v1/proxy/${port}/again`);
+    assert.equal(again.status, 201, again.text);
+    assert.equal(JSON.parse(again.text).url, "/again");
+    assert.equal(readFileSync(path.join(dir, "starts"), "utf8"), "start\nstart\n", "started again once");
+    assert.deepEqual((await second.c.req("GET", "/v1/services")).body.services.worker, { ready: true, exited: null });
+    process.kill(Number(readFileSync(path.join(dir, "pid"), "utf8")), "SIGKILL");
   });
 });
 

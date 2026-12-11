@@ -120,6 +120,7 @@ export class Workload {
       const spec = parseService(name, raw);
       const current = this.services.get(name);
       if (current && current.exited === null) continue;
+      this.events.append("service_started", { service: name, spec });
       if (spec.run) this.start(name, spec);
       else this.services.set(name, { spec, child: null, ready: false, exited: null });
     }
@@ -212,10 +213,30 @@ export class Workload {
     return { id, state: exec.result ? "finished" : "running", result: exec.result };
   }
 
-  /** Rebuilds keyed execs from the log. One a cold start cut off is finished as interrupted. */
+  /**
+   * The service listening on `port`, once it's ready: one still starting, as
+   * after a cold boot, is waited for.
+   */
+  async serviceOn(port: number): Promise<string> {
+    for (const [name, s] of this.services) {
+      if (s.spec.port !== port) continue;
+      if (!s.ready) await this.waitReady(name);
+      return name;
+    }
+    throw new HttpError(404, "service_not_found", `no service listens on port ${port}`);
+  }
+
+  /**
+   * Rebuilds keyed execs from the log, finishing one a cold start cut off as
+   * interrupted, and starts again the command services the log says were
+   * running: a cold boot keeps files but not processes.
+   */
   recover(): void {
+    const services = new Map<string, ServiceSpec>();
     for (const e of this.events.all()) {
-      if (e.type === "exec_started") {
+      if (e.type === "service_started") {
+        services.set(e.service as string, e.spec as ServiceSpec);
+      } else if (e.type === "exec_started") {
         this.execs.set(e.id as string, { request: e.request as ExecRequest, result: null } as Exec);
       } else if (e.type === "exec_finished") {
         const exec = this.execs.get(e.id as string);
@@ -228,6 +249,11 @@ export class Workload {
         this.events.append("exec_finished", { id, result: exec.result });
       }
       exec.done = Promise.resolve(exec.result);
+    }
+    for (const [name, spec] of services) {
+      if (spec.run) this.start(name, spec);
+      else this.services.set(name, { spec, child: null, ready: false, exited: null });
+      this.waitReady(name).catch((err: Error) => log("error", "service didn't come back", { service: name, error: err.message }));
     }
   }
 
