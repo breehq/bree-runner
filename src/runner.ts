@@ -488,9 +488,12 @@ function parseSessionConfig(body: unknown): SessionConfig {
   };
 }
 
-/** How each harness turns off its own tools, leaving only MCP servers. */
+/**
+ * How each harness turns off its own tools, leaving only MCP servers. Claude Code
+ * keeps ToolSearch: without it, every MCP tool loads upfront instead of on demand.
+ */
 const HARNESS_TOOLS_OFF: Partial<Record<HarnessName, Record<string, unknown>>> = {
-  "claude-code": { claudeCode: { options: { tools: [] } } },
+  "claude-code": { claudeCode: { options: { tools: ["ToolSearch"] } } },
 };
 
 function harnessMeta(session: SessionConfig): { _meta?: Record<string, unknown> } {
