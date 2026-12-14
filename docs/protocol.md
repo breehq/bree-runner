@@ -68,7 +68,7 @@ Returns `{"ok": true, "wake_count": n}` at once. If a session is configured and 
 `model`, `mcp_servers` and `system_prompt` are optional.
 
 - **The system prompt** goes to the harness as ACP `systemPrompt` in `append` mode, on `session/new` and on every `session/resume`. A harness that doesn't advertise `session.systemPrompt` fails the request.
-- **`builtin_tools: false`** (default `true`) turns off the harness's own tools, such as its shell and file editing, leaving only the MCP servers. For Claude Code it sets the SDK's `tools` to none through ACP `_meta.claudeCode.options`. A harness the runner can't do this for gets 400 `unsupported` (Codex, for now).
+- **`builtin_tools: false`** (default `true`) turns off the harness's own tools, such as its shell and file editing, leaving only the MCP servers. For Claude Code it sets the SDK's `tools` to `["ToolSearch"]` through ACP `_meta.claudeCode.options`: no shell or file tools, but MCP tools still load on demand rather than all upfront. A harness the runner can't do this for gets 400 `unsupported` (Codex, for now).
 - **`model_credential`** says how the organization pays for models: `anthropic_api_key`, `anthropic_oauth_token` (Claude Code) or `openai_api_key` (Codex); another value for the harness gets 400. The harness starts with only the matching variable (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `OPENAI_API_KEY`) set to `placeholder`, and with any other credential variable in the runner's environment removed. The egress gateway injects the real value (ADR 0012).
 - **The model** is set through the session config option whose category is `model`. A harness without one, or a model it rejects, fails the request.
 

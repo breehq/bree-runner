@@ -186,14 +186,14 @@ describe("builtin tools", () => {
     assert.equal((await first.c.req("PUT", "/v1/session", { harness: "claude-code", cwd: first.cwd, builtin_tools: false })).status, 200);
     await prompt(first.c, "m1", "meta?");
     const { all } = await first.c.waitFor(isRunEnd);
-    assert.match(agentText(all), /meta=\{"claudeCode":\{"options":\{"tools":\[\]\}\}\}$/);
+    assert.match(agentText(all), /meta=\{"claudeCode":\{"options":\{"tools":\["ToolSearch"\]\}\}\}$/);
 
     await first.r.kill();
     const second = await setup({}, stateDir);
     await prompt(second.c, "m2", "meta again?");
     const { event: started } = await second.c.waitFor((e) => e.type === "harness_started" && e.resumed);
     const again = await second.c.waitFor(isRunEnd, started.seq);
-    assert.match(agentText(again.all), /meta=\{"claudeCode":\{"options":\{"tools":\[\]\}\}\}$/);
+    assert.match(agentText(again.all), /meta=\{"claudeCode":\{"options":\{"tools":\["ToolSearch"\]\}\}\}$/);
   });
 });
 
