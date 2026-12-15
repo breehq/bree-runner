@@ -197,6 +197,62 @@ describe("builtin tools", () => {
   });
 });
 
+describe("MCP tool timeout", () => {
+  const bree = { type: "http", name: "bree", url: "http://core.test/mcp", headers: [{ name: "Authorization", value: "Bearer placeholder" }] };
+  const local = { type: "stdio", name: "local", command: "/bin/true" };
+  const mcpOf = (all: unknown[]) => JSON.parse(agentText(all as never).match(/ mcp=(.*)$/)![1]!);
+
+  test("claude-code gets the timeout in its environment, in milliseconds, with the servers unchanged", async () => {
+    const stateDir = path.join(tempDir("runner"), "state");
+    const first = await setup({ MCP_TOOL_TIMEOUT: "5" }, stateDir);
+    const body = { harness: "claude-code", cwd: first.cwd, mcp_servers: [bree], mcp_tool_timeout_s: 4200 };
+    assert.equal((await first.c.req("PUT", "/v1/session", { ...body, mcp_tool_timeout_s: 0 })).status, 400);
+    assert.equal((await first.c.req("PUT", "/v1/session", { ...body, mcp_tool_timeout_s: "4200" })).status, 400);
+    assert.equal((await first.c.req("PUT", "/v1/session", body)).status, 200);
+    assert.equal((await first.c.req("PUT", "/v1/session", { ...body, mcp_tool_timeout_s: 60 })).status, 409);
+    await prompt(first.c, "t1", "mcp?");
+    const { all } = await first.c.waitFor(isRunEnd);
+    assert.deepEqual(mcpOf(all), {
+      servers: [bree],
+      env: { MCP_TOOL_TIMEOUT: "4200000", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "4200000" },
+    });
+
+    await first.r.kill();
+    const second = await setup({}, stateDir);
+    await fetch(`${second.r.base}/healthz`);
+    const { event: started } = await second.c.waitFor((e) => e.type === "harness_started" && e.resumed);
+    await prompt(second.c, "t2", "mcp again?");
+    const again = await second.c.waitFor(isRunEnd, started.seq);
+    assert.deepEqual(mcpOf(again.all).env, { MCP_TOOL_TIMEOUT: "4200000", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "4200000" });
+  });
+
+  test("codex gets its HTTP servers in its config with tool_timeout_sec, and the rest over ACP", async () => {
+    const { c, cwd } = await setup({ CODEX_CONFIG: JSON.stringify({ model_provider: "bree" }) });
+    const body = { harness: "codex", cwd, mcp_servers: [bree, local], mcp_tool_timeout_s: 4200 };
+    const put = await c.req("PUT", "/v1/session", body);
+    assert.equal(put.status, 200, JSON.stringify(put.body));
+    await prompt(c, "t3", "mcp?");
+    const { all } = await c.waitFor(isRunEnd);
+    const mcp = mcpOf(all);
+    assert.deepEqual(mcp.servers, [local]);
+    assert.deepEqual(JSON.parse(mcp.env.CODEX_CONFIG), {
+      model_provider: "bree",
+      mcp_servers: {
+        bree: { url: "http://core.test/mcp", http_headers: { Authorization: "Bearer placeholder" }, tool_timeout_sec: 4200 },
+      },
+    });
+    assert.equal(mcp.env.MCP_TOOL_TIMEOUT, undefined);
+  });
+
+  test("without a timeout, every harness keeps its own and gets the servers over ACP", async () => {
+    const { c, cwd } = await setup({ MCP_TOOL_TIMEOUT: "", CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "", CODEX_CONFIG: "" });
+    assert.equal((await c.req("PUT", "/v1/session", { harness: "codex", cwd, mcp_servers: [bree] })).status, 200);
+    await prompt(c, "t4", "mcp?");
+    const { all } = await c.waitFor(isRunEnd);
+    assert.deepEqual(mcpOf(all), { servers: [bree], env: {} });
+  });
+});
+
 describe("model credential", () => {
   test("the harness gets only the session's credential variable, as a placeholder", async () => {
     const { c, cwd } = await setup({ ANTHROPIC_API_KEY: "sk-real-leaked", OPENAI_API_KEY: "sk-other" });

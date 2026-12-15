@@ -65,11 +65,12 @@ Returns `{"ok": true, "wake_count": n}` at once. If a session is configured and 
 {"harness": "claude-code", "model": "sonnet", "cwd": "/workspace", "mcp_servers": [/* ACP McpServer objects, verbatim */], "system_prompt": "You are Bree's front agent…"}
 ```
 
-`model`, `mcp_servers` and `system_prompt` are optional.
+`model`, `mcp_servers`, `system_prompt` and `mcp_tool_timeout_s` are optional.
 
 - **The system prompt** goes to the harness as ACP `systemPrompt` in `append` mode, on `session/new` and on every `session/resume`. A harness that doesn't advertise `session.systemPrompt` fails the request.
 - **`builtin_tools: false`** (default `true`) turns off the harness's own tools, such as its shell and file editing, leaving only the MCP servers. For Claude Code it sets the SDK's `tools` to `["ToolSearch"]` through ACP `_meta.claudeCode.options`: no shell or file tools, but MCP tools still load on demand rather than all upfront. A harness the runner can't do this for gets 400 `unsupported` (Codex, for now).
 - **`model_credential`** says how the organization pays for models: `anthropic_api_key`, `anthropic_oauth_token` (Claude Code) or `openai_api_key` (Codex); another value for the harness gets 400. The harness starts with only the matching variable (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` or `OPENAI_API_KEY`) set to `placeholder`, and with any other credential variable in the runner's environment removed. The egress gateway injects the real value (ADR 0012).
+- **`mcp_tool_timeout_s`** is how long the harness waits for one MCP tool call, in seconds: the core's longest wait for a person's approval plus time to run, so the harness doesn't give up on a call and retry it. Claude Code gets it as `MCP_TOOL_TIMEOUT` and `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, in milliseconds. Codex gets it as `tool_timeout_sec` on each HTTP server, which its ACP adapter can't set, so those servers go to Codex through `CODEX_CONFIG` (merged with any in the runner's environment) instead of ACP's `mcpServers`. Without it, each harness keeps its own default (60 seconds for both).
 - **The model** is set through the session config option whose category is `model`. A harness without one, or a model it rejects, fails the request.
 
 - **`acp_session_id`** resumes that session instead of opening a new one: a session moved here from another sandbox, whose files `PUT /v1/session/archive` wrote first.

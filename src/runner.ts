@@ -18,6 +18,7 @@ import {
   type Message,
 } from "./jsonrpc.js";
 import { log } from "./log.js";
+import { harnessMcp } from "./mcp.js";
 import { isSessionPath, sessionPaths } from "./sessions.js";
 import { extract, pack, type Extracted } from "./tar.js";
 import type { Readable } from "node:stream";
@@ -57,6 +58,7 @@ type SessionConfig = {
   system_prompt: string | null;
   builtin_tools: boolean;
   model_credential: ModelCredential | null;
+  mcp_tool_timeout_s: number | null;
 };
 
 /**
@@ -301,8 +303,13 @@ export class Runner {
     try {
       mkdirSync(session.cwd, { recursive: true });
       if (!existsSync(this.gitConfig)) writeGitConfig(this.gitConfig, null);
-      const env = harnessEnv(process.env, session.model_credential, this.gitConfig);
-      self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, env, {
+      const mcp = harnessMcp(
+        session.harness,
+        session.mcp_servers,
+        session.mcp_tool_timeout_s ?? null,
+        harnessEnv(process.env, session.model_credential, this.gitConfig),
+      );
+      self = await Harness.start(this.config.harnessCommands[session.harness], session.cwd, mcp.env, {
         onMessage: (m) => this.fromHarness(self, m),
         onExit: (code, signal) => this.onHarnessExit(self, code, signal),
       });
@@ -317,7 +324,7 @@ export class Runner {
       this.init = init;
       const params = {
         cwd: session.cwd,
-        mcpServers: session.mcp_servers,
+        mcpServers: mcp.servers,
         ...systemPromptParam(init, session),
         ...harnessMeta(session),
       };
@@ -437,6 +444,7 @@ function configOf(s: SessionConfig): SessionConfig {
     system_prompt: s.system_prompt,
     builtin_tools: s.builtin_tools,
     model_credential: s.model_credential,
+    mcp_tool_timeout_s: s.mcp_tool_timeout_s ?? null,
   };
 }
 
@@ -450,7 +458,7 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 function parseSessionConfig(body: unknown): SessionConfig {
   if (!isObject(body)) throw new HttpError(400, "bad_request", "expected a JSON object");
-  const { harness, model, cwd, mcp_servers, system_prompt, builtin_tools, model_credential } = body;
+  const { harness, model, cwd, mcp_servers, system_prompt, builtin_tools, model_credential, mcp_tool_timeout_s } = body;
   if (typeof harness !== "string" || !HARNESSES.includes(harness as HarnessName)) {
     throw new HttpError(400, "bad_request", `harness must be one of ${HARNESSES.join(", ")}`);
   }
@@ -474,6 +482,13 @@ function parseSessionConfig(body: unknown): SessionConfig {
   ) {
     throw new HttpError(400, "bad_request", `model_credential ${JSON.stringify(model_credential)} doesn't work with ${harness}`);
   }
+  if (
+    mcp_tool_timeout_s !== undefined &&
+    mcp_tool_timeout_s !== null &&
+    !(Number.isInteger(mcp_tool_timeout_s) && (mcp_tool_timeout_s as number) > 0)
+  ) {
+    throw new HttpError(400, "bad_request", "mcp_tool_timeout_s must be a positive integer");
+  }
   if (builtin_tools === false && !HARNESS_TOOLS_OFF[harness as HarnessName]) {
     throw new HttpError(400, "unsupported", `builtin_tools: false is not supported for ${harness} yet`);
   }
@@ -485,6 +500,7 @@ function parseSessionConfig(body: unknown): SessionConfig {
     system_prompt: (system_prompt as string | undefined) || null,
     builtin_tools: builtin_tools !== false,
     model_credential: (model_credential as ModelCredential | undefined) ?? null,
+    mcp_tool_timeout_s: (mcp_tool_timeout_s as number | undefined) ?? null,
   };
 }
 

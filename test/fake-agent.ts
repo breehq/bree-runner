@@ -7,7 +7,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { agent, ndJsonStream, RequestError, type AgentContext } from "@agentclientprotocol/sdk/experimental/v2";
 
-type Stored = { cwd: string; model: string; history: string[]; resumes: number; system?: string | null; meta?: unknown };
+type Stored = { cwd: string; model: string; history: string[]; resumes: number; system?: string | null; meta?: unknown; mcp?: unknown };
 type Block = { type: string; text?: string };
 
 const stateDir = process.env.FAKE_AGENT_STATE_DIR ?? path.join(process.cwd(), ".fake-agent");
@@ -55,6 +55,11 @@ async function work(ctx: AgentContext, sessionId: string, prompt: string, w: Wor
     await update(ctx, sessionId, chunk(`from fake (model=${s.model} history=${s.history.length} resumes=${s.resumes})`));
     if (prompt.includes("system")) await update(ctx, sessionId, chunk(` system=${s.system ?? "none"}`));
     if (prompt.includes("meta")) await update(ctx, sessionId, chunk(` meta=${JSON.stringify(s.meta)}`));
+    if (prompt.includes("mcp")) {
+      const vars = ["MCP_TOOL_TIMEOUT", "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "CODEX_CONFIG"];
+      const env = Object.fromEntries(vars.filter((v) => process.env[v]).map((v) => [v, process.env[v]]));
+      await update(ctx, sessionId, chunk(` mcp=${JSON.stringify({ servers: s.mcp ?? null, env })}`));
+    }
     if (prompt.includes("gitconfig")) await update(ctx, sessionId, chunk(` gitconfig=${process.env.GIT_CONFIG_GLOBAL}`));
     if (prompt.includes("credential")) {
       const vars = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"].filter((v) => process.env[v] !== undefined);
@@ -91,18 +96,27 @@ const app = agent({ name: "fake-agent" })
     capabilities: { session: { systemPrompt: {} } },
   }) as never)
   .onRequest("session/new", ({ params }) => {
-    const p = params as { cwd: string; systemPrompt?: never; _meta?: unknown };
+    const p = params as { cwd: string; systemPrompt?: never; _meta?: unknown; mcpServers?: unknown };
     const sessionId = randomUUID();
-    write(sessionId, { cwd: p.cwd, model: "fake-small", history: [], resumes: 0, system: systemText(p.systemPrompt), meta: p._meta ?? null });
+    write(sessionId, {
+      cwd: p.cwd,
+      model: "fake-small",
+      history: [],
+      resumes: 0,
+      system: systemText(p.systemPrompt),
+      meta: p._meta ?? null,
+      mcp: p.mcpServers ?? null,
+    });
     return { sessionId, configOptions: configOptions("fake-small") } as never;
   })
   .onRequest("session/resume", async ({ params, client }) => {
-    const p = params as { sessionId: string; systemPrompt?: never; _meta?: unknown };
+    const p = params as { sessionId: string; systemPrompt?: never; _meta?: unknown; mcpServers?: unknown };
     if (!existsSync(file(p.sessionId))) throw RequestError.invalidParams({ sessionId: p.sessionId }, "unknown session");
     const s = read(p.sessionId);
     s.resumes += 1;
     s.system = systemText(p.systemPrompt);
     s.meta = p._meta ?? null;
+    s.mcp = p.mcpServers ?? null;
     write(p.sessionId, s);
     await update(client, p.sessionId, { sessionUpdate: "state_update", state: "idle" });
     return { configOptions: configOptions(s.model) } as never;
