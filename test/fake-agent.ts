@@ -93,7 +93,7 @@ const app = agent({ name: "fake-agent" })
   .onRequest("initialize", () => ({
     protocolVersion: 2,
     info: { name: "fake-agent", version: "0.0.2" },
-    capabilities: { session: { systemPrompt: {} } },
+    capabilities: { session: { systemPrompt: process.env.FAKE_AGENT_APPEND_ONLY ? {} : { mode: { override: {} } } } },
   }) as never)
   .onRequest("session/new", ({ params }) => {
     const p = params as { cwd: string; systemPrompt?: never; _meta?: unknown; mcpServers?: unknown };
