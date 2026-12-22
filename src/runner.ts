@@ -26,7 +26,7 @@ import type { Readable } from "node:stream";
 export const PROTOCOL_VERSIONS = ["v1"] as const;
 export const ACP_PROTOCOL_VERSION = 2;
 /** Additions to protocol v1 that the core can't assume of an older runner. */
-export const FEATURES = ["epoch", "exec_id", "signal_event", "proxy", "service_restart"];
+export const FEATURES = ["epoch", "exec_id", "signal_event", "proxy", "service_restart", "system_prompt_mode"];
 
 /** Methods for the session's lifecycle, which the runner owns. */
 const RUNNER_OWNED = new Set([
@@ -56,6 +56,7 @@ type SessionConfig = {
   cwd: string;
   mcp_servers: McpServer[];
   system_prompt: string | null;
+  system_prompt_mode: SystemPromptMode;
   builtin_tools: boolean;
   model_credential: ModelCredential | null;
   mcp_tool_timeout_s: number | null;
@@ -90,6 +91,8 @@ export function harnessEnv(base: NodeJS.ProcessEnv, credential: ModelCredential 
   return env;
 }
 
+type SystemPromptMode = "append" | "override";
+
 type PersistedSession = SessionConfig & { acp_session_id: string | null };
 
 type HarnessState = "stopped" | "starting" | "ready" | "failed";
@@ -97,7 +100,7 @@ type HarnessState = "stopped" | "starting" | "ready" | "failed";
 type InitializeResult = {
   protocolVersion: number;
   info?: { name: string; version: string } | null;
-  capabilities?: { session?: { systemPrompt?: unknown } | null } & Record<string, unknown>;
+  capabilities?: { session?: { systemPrompt?: { mode?: { override?: unknown } | null } | null } | null } & Record<string, unknown>;
 };
 
 type SessionResult = { sessionId?: string; configOptions?: SessionConfigOption[] };
@@ -442,6 +445,7 @@ function configOf(s: SessionConfig): SessionConfig {
     cwd: s.cwd,
     mcp_servers: s.mcp_servers,
     system_prompt: s.system_prompt,
+    system_prompt_mode: s.system_prompt_mode ?? "append",
     builtin_tools: s.builtin_tools,
     model_credential: s.model_credential,
     mcp_tool_timeout_s: s.mcp_tool_timeout_s ?? null,
@@ -458,7 +462,8 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 function parseSessionConfig(body: unknown): SessionConfig {
   if (!isObject(body)) throw new HttpError(400, "bad_request", "expected a JSON object");
-  const { harness, model, cwd, mcp_servers, system_prompt, builtin_tools, model_credential, mcp_tool_timeout_s } = body;
+  const { harness, model, cwd, mcp_servers, system_prompt, system_prompt_mode, builtin_tools, model_credential, mcp_tool_timeout_s } =
+    body;
   if (typeof harness !== "string" || !HARNESSES.includes(harness as HarnessName)) {
     throw new HttpError(400, "bad_request", `harness must be one of ${HARNESSES.join(", ")}`);
   }
@@ -471,6 +476,12 @@ function parseSessionConfig(body: unknown): SessionConfig {
   }
   if (system_prompt !== undefined && system_prompt !== null && typeof system_prompt !== "string") {
     throw new HttpError(400, "bad_request", "system_prompt must be a string");
+  }
+  if (![undefined, null, "append", "override"].includes(system_prompt_mode as string)) {
+    throw new HttpError(400, "bad_request", "system_prompt_mode must be append or override");
+  }
+  if (system_prompt_mode === "override" && !system_prompt) {
+    throw new HttpError(400, "bad_request", "system_prompt_mode: override needs a system_prompt");
   }
   if (builtin_tools !== undefined && typeof builtin_tools !== "boolean") {
     throw new HttpError(400, "bad_request", "builtin_tools must be a boolean");
@@ -492,12 +503,16 @@ function parseSessionConfig(body: unknown): SessionConfig {
   if (builtin_tools === false && !HARNESS_TOOLS_OFF[harness as HarnessName]) {
     throw new HttpError(400, "unsupported", `builtin_tools: false is not supported for ${harness} yet`);
   }
+  if (system_prompt_mode === "override" && !HARNESS_PROMPT_OVERRIDE.includes(harness as HarnessName)) {
+    throw new HttpError(400, "unsupported", `system_prompt_mode: override is not supported for ${harness} yet`);
+  }
   return {
     harness: harness as HarnessName,
     model: (model as string | undefined) || null,
     cwd,
     mcp_servers: (mcp_servers ?? []) as McpServer[],
     system_prompt: (system_prompt as string | undefined) || null,
+    system_prompt_mode: (system_prompt_mode as SystemPromptMode | undefined) ?? "append",
     builtin_tools: builtin_tools !== false,
     model_credential: (model_credential as ModelCredential | undefined) ?? null,
     mcp_tool_timeout_s: (mcp_tool_timeout_s as number | undefined) ?? null,
@@ -512,18 +527,25 @@ const HARNESS_TOOLS_OFF: Partial<Record<HarnessName, Record<string, unknown>>> =
   "claude-code": { claudeCode: { options: { tools: ["ToolSearch"] } } },
 };
 
+const HARNESS_PROMPT_OVERRIDE: HarnessName[] = ["claude-code"];
+
 function harnessMeta(session: SessionConfig): { _meta?: Record<string, unknown> } {
   if (session.builtin_tools !== false) return {};
   return { _meta: HARNESS_TOOLS_OFF[session.harness] };
 }
 
-/** ACP's `systemPrompt` in append mode. A harness that doesn't advertise it fails the session. */
+/** ACP's `systemPrompt` in the session's mode. A harness that doesn't advertise the mode fails the session. */
 function systemPromptParam(init: InitializeResult, session: SessionConfig): { systemPrompt?: unknown } {
   if (!session.system_prompt) return {};
-  if (init.capabilities?.session?.systemPrompt == null) {
+  const supported = init.capabilities?.session?.systemPrompt;
+  if (supported == null) {
     throw new Error("the harness does not support an appended system prompt");
   }
-  return { systemPrompt: { mode: "append", content: [{ type: "text", text: session.system_prompt }] } };
+  const mode = session.system_prompt_mode ?? "append";
+  if (mode === "override" && supported.mode?.override == null) {
+    throw new Error("the harness does not support overriding its system prompt");
+  }
+  return { systemPrompt: { mode, content: [{ type: "text", text: session.system_prompt }] } };
 }
 
 function parseGitIdentity(value: unknown): GitIdentity | null {

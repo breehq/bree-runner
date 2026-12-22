@@ -178,6 +178,74 @@ describe("system prompt", () => {
   });
 });
 
+describe("system prompt override", () => {
+  const prompted = { harness: "claude-code", system_prompt: "You are the front agent." };
+
+  test("replaces the harness's prompt on session/new and again on session/resume after a restart", async () => {
+    const stateDir = path.join(tempDir("runner"), "state");
+    const first = await setup({}, stateDir);
+    assert.ok((await first.c.req("GET", "/v1/info")).body.features.includes("system_prompt_mode"));
+    const body = { ...prompted, cwd: first.cwd, system_prompt_mode: "override" };
+    assert.equal((await first.c.req("PUT", "/v1/session", body)).status, 200);
+    assert.equal((await first.c.req("PUT", "/v1/session", body)).status, 200);
+    assert.equal((await first.c.req("PUT", "/v1/session", { ...body, system_prompt_mode: "append" })).status, 409);
+    await prompt(first.c, "o1", "system?");
+    const { all } = await first.c.waitFor(isRunEnd);
+    assert.match(agentText(all), /system=override:You are the front agent\.$/);
+
+    await first.r.kill();
+    const second = await setup({}, stateDir);
+    await fetch(`${second.r.base}/healthz`);
+    const { event: started } = await second.c.waitFor((e) => e.type === "harness_started" && e.resumed);
+    await prompt(second.c, "o2", "system again?");
+    const again = await second.c.waitFor(isRunEnd, started.seq);
+    assert.match(agentText(again.all), /resumes=1\) system=override:You are the front agent\.$/);
+  });
+
+  test("refuses another mode, a missing prompt and codex", async () => {
+    const { c, cwd } = await setup();
+    const put = (body: Record<string, unknown>) => c.req("PUT", "/v1/session", { cwd, ...body });
+    for (const system_prompt_mode of ["replace", "", true, 1]) {
+      assert.equal((await put({ ...prompted, system_prompt_mode })).body.error, "bad_request", String(system_prompt_mode));
+    }
+    for (const system_prompt of [undefined, null, ""]) {
+      const refused = await put({ harness: "claude-code", system_prompt, system_prompt_mode: "override" });
+      assert.deepEqual([refused.status, refused.body.error], [400, "bad_request"], String(system_prompt));
+    }
+    const codex = await put({ ...prompted, harness: "codex", system_prompt_mode: "override" });
+    assert.deepEqual([codex.status, codex.body.error], [400, "unsupported"]);
+    assert.equal((await c.req("GET", "/v1/info")).body.session_state, "unconfigured");
+  });
+
+  test("fails loudly, never appending, when the adapter doesn't advertise override", async () => {
+    const { c, cwd } = await setup({ FAKE_AGENT_APPEND_ONLY: "1" });
+    const res = await c.req("PUT", "/v1/session", { ...prompted, cwd, system_prompt_mode: "override" });
+    assert.deepEqual([res.status, res.body.error], [502, "harness_failed"]);
+    assert.match(res.body.message, /overriding its system prompt/);
+    const sent = (await c.events(0)).filter((e) => e.type === "acp" && e.from === "runner").map((e) => e.message.method);
+    assert.deepEqual(sent, ["initialize"]);
+  });
+
+  test("a session stored without a mode is an append session", async () => {
+    const stateDir = path.join(tempDir("runner"), "state");
+    const first = await setup({}, stateDir);
+    const body = { ...prompted, cwd: first.cwd };
+    assert.equal((await first.c.req("PUT", "/v1/session", body)).status, 200);
+    await first.r.kill();
+    const sessionFile = path.join(stateDir, "session.json");
+    const { system_prompt_mode: _, ...stored } = JSON.parse(readFileSync(sessionFile, "utf8"));
+    writeFileSync(sessionFile, JSON.stringify(stored));
+
+    const second = await setup({}, stateDir);
+    assert.equal((await second.c.req("PUT", "/v1/session", body)).status, 200);
+    assert.equal((await second.c.req("PUT", "/v1/session", { ...body, system_prompt_mode: "append" })).status, 200);
+    assert.equal((await second.c.req("PUT", "/v1/session", { ...body, system_prompt_mode: "override" })).status, 409);
+    await prompt(second.c, "old", "system?");
+    const { all } = await second.c.waitFor(isRunEnd);
+    assert.match(agentText(all), /system=append:You are the front agent\.$/);
+  });
+});
+
 describe("builtin tools", () => {
   test("off for claude-code passes the tools option on new and resume; codex refuses", async () => {
     const stateDir = path.join(tempDir("runner"), "state");
